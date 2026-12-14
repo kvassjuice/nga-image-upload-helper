@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.7.0
+// @version      2.7.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片插入编辑器时按开关折叠，批量上传只折叠成一块
 // @author       -
 // @match        *://nga.cn/*
@@ -16,6 +16,7 @@
 // @downloadURL  https://raw.githubusercontent.com/kvassjuice/nga-image-upload-helper/main/nga-image-upload-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/kvassjuice/nga-image-upload-helper/main/nga-image-upload-helper.user.js
 // @supportURL   https://github.com/kvassjuice/nga-image-upload-helper
+// @license      MIT
 // ==/UserScript==
 
 (function () {
@@ -391,7 +392,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.7.0';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.7.1';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
