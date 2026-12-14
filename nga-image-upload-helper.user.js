@@ -13,6 +13,9 @@
 // @match        *://*.ngacn.cc/*
 // @run-at       document-idle
 // @grant        none
+// @downloadURL  https://raw.githubusercontent.com/kvassjuice/nga-image-upload-helper/main/nga-image-upload-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/kvassjuice/nga-image-upload-helper/main/nga-image-upload-helper.user.js
+// @supportURL   https://github.com/kvassjuice/nga-image-upload-helper
 // ==/UserScript==
 
 (function () {
