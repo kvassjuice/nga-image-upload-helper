@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.8.0
+// @version      2.8.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠（可视化编辑器下自动展开），支持批量删除附件
 // @author       -
 // @match        *://nga.cn/*
@@ -471,7 +471,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.8.0';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.8.1';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
