@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.8.1
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠（可视化编辑器下自动展开），支持批量删除附件
+// @version      2.9.0
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持无弹窗批量删除附件
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -188,35 +188,159 @@
     return txt.replace(ATTACH_IMG_RE, FOLD_OPEN + '[img]$1[/img]' + FOLD_CLOSE);
   }
 
-  // 可视化编辑器里折叠块默认收起、图片看不到；切过去之前先把折叠标签摘掉
-  function unfoldContent(txt) {
-    return txt.split(FOLD_OPEN).join('').split(FOLD_CLOSE).join('');
+  // 可视化编辑器：站点自己的 onload 消息偶发丢失会导致 iframe 永久白屏。
+  // 这里监听 iframe 是否有响应；若一直没响应就由脚本重新补发初始化消息（可重复发送）。
+  const EDITOR_VAR_NAMES = ('__NOW __CACHE_PATH __IMG_BASE __IMGPATH __IMG_STYLE __COMMONRES_PATH __BBSURL ' +
+    '__ATTACH_BASE __ATTACH_BASE_UPLOAD __ATTACH_BASE_UPLOAD_SEC __ATTACH_BASE_VIEW __ATTACH_BASE_VIEW_SEC ' +
+    '__RES_BASE __RES_BASE_SEC __CURRENT_FID __CURRENT_F_BIT __JSBASE __CSSBASE __UICON_BASE').split(' ');
+
+  function buildEditorVars(win) {
+    let vv = '';
+    for (let i = 0; i < EDITOR_VAR_NAMES.length; i++) {
+      const name = EDITOR_VAR_NAMES[i];
+      let val = '';
+      try { val = win[name]; } catch (e) { val = ''; }
+      vv += name + '=' + JSON.stringify(val == null ? '' : String(val)) + ';';
+    }
+    return vv;
   }
 
-  // 包裹「切换可视化编辑器」按钮：打开前自动展开折叠
-  function wrapWysiwygSwitch(win) {
+  function sendEditorBootstrap(win, pf) {
+    let f;
+    try { f = pf && pf.o_wysiwyg_editor; } catch (e) { f = null; }
+    if (!f || !f.contentWindow) return false;
+    let content = '';
+    try { content = (pf.o_content && typeof pf.o_content.value === 'string') ? pf.o_content.value : ''; } catch (e) { content = ''; }
+    let smiles = {};
+    try { if (win.ubbcode && win.ubbcode.smiles) smiles = win.ubbcode.smiles; } catch (e) { smiles = {}; }
+    try {
+      f.contentWindow.postMessage('setVarFromParentFrame null ' + buildEditorVars(win), '*');
+      f.contentWindow.postMessage('setSmilesFromParentFrame null ' + JSON.stringify(smiles), '*');
+      f.contentWindow.postMessage('loadContentFromParentFrame null ' + content, '*');
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function hookWysiwygToggle(win) {
     let pf;
     try { pf = win.postfunc; } catch (e) { return; }
     const sw = pf && pf.o_wysiwyg_editor_sw;
-    if (!sw || sw.__ngaUnfoldHooked) return;
-    sw.__ngaUnfoldHooked = true;
+    if (!sw || sw.__ngaWysiwygHooked) return;
+    sw.__ngaWysiwygHooked = true;
 
-    const orig = sw.onclick;
-    sw.onclick = function (e) {
-      try {
-        if (!this._open && readFold()) {
-          const o = pf.o_content;
-          if (o && typeof o.value === 'string' && o.value.indexOf(FOLD_OPEN) !== -1) {
-            o.value = unfoldContent(o.value);
-            log('切到可视化编辑器前已展开图片折叠');
+    const state = { alive: false, tries: 0, timer: 0, lastSend: 0 };
+
+    // 只要收到同源 iframe 发来的任何消息，就认为可视化编辑器已正常启动
+    try {
+      win.addEventListener('message', function (e) {
+        try {
+          const f = pf.o_wysiwyg_editor;
+          if (f && e.source === f.contentWindow) {
+            state.alive = true;
           }
+        } catch (err) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+
+    function stopWatch() {
+      if (state.timer) {
+        try { clearInterval(state.timer); } catch (e) { /* ignore */ }
+        state.timer = 0;
+      }
+    }
+
+    function startWatch() {
+      stopWatch();
+      state.alive = false;
+      state.tries = 0;
+      state.lastSend = 0;
+      const start = Date.now();
+      state.timer = setInterval(function () {
+        try {
+          if (!sw._open) { stopWatch(); return; }
+          if (state.alive) { stopWatch(); return; }
+          const f = pf.o_wysiwyg_editor;
+          if (!f || !f.src || f.src === 'about:blank') return;
+          const now = Date.now();
+          // 先给站点自身 onload 留 1.2 秒；之后每 1.5 秒补发一次，最多 5 次
+          if (now - start < 1200) return;
+          if (state.lastSend && now - state.lastSend < 1500) return;
+          if (state.tries >= 5) { stopWatch(); return; }
+          state.tries++;
+          state.lastSend = now;
+          sendEditorBootstrap(win, pf);
+          log('可视化编辑器未响应，已重新发送正文（第 ' + state.tries + ' 次）');
+        } catch (err) { stopWatch(); }
+      }, 300);
+    }
+
+    // iframe 加载完成后兜底检查一次：若站点 onload 没发出内容（白屏），立即补发
+    try {
+      const ed = pf.o_wysiwyg_editor;
+      if (ed && !ed.__ngaWysiwygLoadHooked) {
+        ed.__ngaWysiwygLoadHooked = true;
+        ed.addEventListener('load', function () {
+          setTimeout(function () {
+            try {
+              if (sw._open && !state.alive && ed.src && ed.src !== 'about:blank') {
+                state.tries++;
+                state.lastSend = Date.now();
+                sendEditorBootstrap(win, pf);
+                log('可视化编辑器加载后未响应，已补发正文');
+              }
+            } catch (e) { /* ignore */ }
+          }, 500);
+        });
+      }
+    } catch (e) { /* ignore */ }
+
+    // 捕获阶段监听点击，确保拿到切换前的状态
+    sw.addEventListener('click', function () {
+      try {
+        if (!sw._open) {
+          // 即将打开：稍后站点处理器把 _open 置 1、src 设好后开始看门狗
+          setTimeout(function () {
+            try { if (sw._open) startWatch(); } catch (e) { /* ignore */ }
+          }, 0);
+        } else {
+          stopWatch();
+          state.alive = false;
         }
-      } catch (err) { /* ignore */ }
-      return orig ? orig.call(this, e) : null;
-    };
+      } catch (e) { /* ignore */ }
+    }, true);
   }
 
-  // 批量删除已上传附件（站点每行自带「删除附件」按钮，仅已发布主题可用）
+  const CONFIRM_BYPASS_ATTR = 'data-nga-bypass-confirm';
+
+  // 在页面上下文里包一层 window.confirm：批删期间直接放行，平时保持原行为
+  function installConfirmBypass(win) {
+    if (win.__ngaConfirmBypassInstalled) return;
+    win.__ngaConfirmBypassInstalled = true;
+    try {
+      const doc = win.document;
+      const s = doc.createElement('script');
+      s.textContent = '(function(){ if (window.__ngaConfirmBypassPage) return; window.__ngaConfirmBypassPage = 1;' +
+        ' var orig = window.confirm;' +
+        ' window.confirm = function(msg){' +
+        '  try { if (document.documentElement && document.documentElement.getAttribute("' + CONFIRM_BYPASS_ATTR + '") === "1") return true; } catch (e) {}' +
+        '  return orig ? orig.call(window, msg) : true;' +
+        ' }; })();';
+      (doc.head || doc.documentElement).appendChild(s);
+      if (s.parentNode) s.parentNode.removeChild(s);
+    } catch (e) { /* CSP 等异常时退回直接改 confirm */ }
+    try {
+      if (!win.__ngaConfirmBypassDirect) {
+        win.__ngaConfirmBypassDirect = true;
+        const orig = win.confirm;
+        win.confirm = function () {
+          try { if (win.document.documentElement.getAttribute(CONFIRM_BYPASS_ATTR) === '1') return true; } catch (e) { /* ignore */ }
+          return orig ? orig.apply(win, arguments) : true;
+        };
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  // 批量删除已上传附件：不弹任何提示，静默点击站点自带的「删除附件」按钮
   function batchDeleteAttach(win) {
     const doc = win.document;
     let btns = [];
@@ -224,23 +348,19 @@
       btns = [].slice.call(doc.querySelectorAll('#uploadedattach button.deleteAttach'));
     } catch (e) { btns = []; }
     if (!btns.length) {
-      try { win.alert('没有可批量删除的附件（只有已发布主题的附件支持删除）'); } catch (e) { /* ignore */ }
+      log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
       return;
     }
-    let ok = false;
-    try { ok = win.confirm('确定删除当前已上传的 ' + btns.length + ' 个附件吗？删除后无法恢复。'); } catch (e) { ok = false; }
-    if (!ok) return;
-
-    const origConfirm = win.confirm;
+    installConfirmBypass(win);
+    const root = doc.documentElement;
+    try { root.setAttribute(CONFIRM_BYPASS_ATTR, '1'); } catch (e) { /* ignore */ }
     try {
-      win.confirm = function () { return true; };
-    } catch (e) { /* ignore */ }
-    btns.forEach(function (b) {
-      try { b.click(); } catch (e) { /* ignore */ }
-    });
-    setTimeout(function () {
-      try { win.confirm = origConfirm; } catch (e) { /* ignore */ }
-    }, 1000);
+      btns.forEach(function (b) {
+        try { b.click(); } catch (e) { /* ignore */ }
+      });
+    } finally {
+      try { root.removeAttribute(CONFIRM_BYPASS_ATTR); } catch (e) { /* ignore */ }
+    }
     log('已批量删除 ' + btns.length + ' 个附件');
   }
 
@@ -451,7 +571,7 @@
       'border-left:3px solid #e74c3c'
     ].join(';');
     delBtn.textContent = '批量删除附件';
-    delBtn.title = '一键删除当前已上传的全部附件（二次确认）';
+    delBtn.title = '一键静默删除当前已上传的全部附件';
     delBtn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
@@ -471,7 +591,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.8.1';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.9.0';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
@@ -505,7 +625,7 @@
   function scan(doc, win) {
     if (!doc || !doc.body) return;
     hookPostfunc(win);
-    wrapWysiwygSwitch(win);
+    hookWysiwygToggle(win);
 
     if (!hasUploader(doc)) return;
 
