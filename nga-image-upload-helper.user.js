@@ -265,7 +265,12 @@
           // 先给站点自身 onload 留 1.2 秒；之后每 1.5 秒补发一次，最多 5 次
           if (now - start < 1200) return;
           if (state.lastSend && now - state.lastSend < 1500) return;
-          if (state.tries >= 5) { stopWatch(); return; }
+          if (state.tries >= 5) {
+            stopWatch();
+            log('可视化编辑器加载失败，已切回传统编辑器');
+            try { if (sw._open) sw.click(); } catch (e) { /* ignore */ }
+            return;
+          }
           state.tries++;
           state.lastSend = now;
           sendEditorBootstrap(win, pf);
