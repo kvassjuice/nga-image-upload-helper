@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.7.4
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片插入编辑器时按开关折叠，批量上传只折叠成一块
+// @version      2.8.0
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠（可视化编辑器下自动展开），支持批量删除附件
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -36,6 +36,7 @@
   const BADGE_ID = 'nga-auto-upload-badge';
   const PANEL_ID = 'nga-auto-upload-panel';
   const FOLD_BTN_ID = 'nga-auto-fold-btn';
+  const DEL_BTN_ID = 'nga-auto-del-btn';
 
   // NGA 附件行的压缩单选框：name=attachment_file<随机数>_auto_size
   // value: 0=不压缩(原图) 1=自动压缩 5=压缩(pngquant) 8=转webp
@@ -187,6 +188,62 @@
     return txt.replace(ATTACH_IMG_RE, FOLD_OPEN + '[img]$1[/img]' + FOLD_CLOSE);
   }
 
+  // 可视化编辑器里折叠块默认收起、图片看不到；切过去之前先把折叠标签摘掉
+  function unfoldContent(txt) {
+    return txt.split(FOLD_OPEN).join('').split(FOLD_CLOSE).join('');
+  }
+
+  // 包裹「切换可视化编辑器」按钮：打开前自动展开折叠
+  function wrapWysiwygSwitch(win) {
+    let pf;
+    try { pf = win.postfunc; } catch (e) { return; }
+    const sw = pf && pf.o_wysiwyg_editor_sw;
+    if (!sw || sw.__ngaUnfoldHooked) return;
+    sw.__ngaUnfoldHooked = true;
+
+    const orig = sw.onclick;
+    sw.onclick = function (e) {
+      try {
+        if (!this._open && readFold()) {
+          const o = pf.o_content;
+          if (o && typeof o.value === 'string' && o.value.indexOf(FOLD_OPEN) !== -1) {
+            o.value = unfoldContent(o.value);
+            log('切到可视化编辑器前已展开图片折叠');
+          }
+        }
+      } catch (err) { /* ignore */ }
+      return orig ? orig.call(this, e) : null;
+    };
+  }
+
+  // 批量删除已上传附件（站点每行自带「删除附件」按钮，仅已发布主题可用）
+  function batchDeleteAttach(win) {
+    const doc = win.document;
+    let btns = [];
+    try {
+      btns = [].slice.call(doc.querySelectorAll('#uploadedattach button.deleteAttach'));
+    } catch (e) { btns = []; }
+    if (!btns.length) {
+      try { win.alert('没有可批量删除的附件（只有已发布主题的附件支持删除）'); } catch (e) { /* ignore */ }
+      return;
+    }
+    let ok = false;
+    try { ok = win.confirm('确定删除当前已上传的 ' + btns.length + ' 个附件吗？删除后无法恢复。'); } catch (e) { ok = false; }
+    if (!ok) return;
+
+    const origConfirm = win.confirm;
+    try {
+      win.confirm = function () { return true; };
+    } catch (e) { /* ignore */ }
+    btns.forEach(function (b) {
+      try { b.click(); } catch (e) { /* ignore */ }
+    });
+    setTimeout(function () {
+      try { win.confirm = origConfirm; } catch (e) { /* ignore */ }
+    }, 1000);
+    log('已批量删除 ' + btns.length + ' 个附件');
+  }
+
   function fireChange(el) {
     try {
       const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -255,6 +312,10 @@
       pf.__ngaAddTextHooked = true;
       const origAddText = pf.addText;
       pf.addText = function (txt) {
+        // 可视化编辑器打开时，站点只把内容发给 iframe，不写 textarea；此处不能再改 textarea，否则内容会错位
+        const wysiwygOpen = !!(this.o_wysiwyg_editor_sw && this.o_wysiwyg_editor_sw._open);
+        if (wysiwygOpen) return origAddText.apply(this, arguments);
+
         const fold = readFold();
         const img = isAttachImgText(txt);
 
@@ -380,8 +441,26 @@
       toggleFold(win);
     }, true);
 
+    const delBtn = doc.createElement('div');
+    delBtn.id = DEL_BTN_ID;
+    delBtn.style.cssText = [
+      'padding:5px 10px', 'border-radius:6px', 'cursor:pointer',
+      'font:12px/1.6 "Microsoft YaHei",sans-serif',
+      'background:rgba(0,0,0,.72)', 'color:#fff', 'user-select:none',
+      'box-shadow:0 2px 8px rgba(0,0,0,.3)', 'opacity:.85',
+      'border-left:3px solid #e74c3c'
+    ].join(';');
+    delBtn.textContent = '批量删除附件';
+    delBtn.title = '一键删除当前已上传的全部附件（二次确认）';
+    delBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      batchDeleteAttach(win);
+    }, true);
+
     panel.appendChild(badge);
     panel.appendChild(foldBtn);
+    panel.appendChild(delBtn);
     doc.body.appendChild(panel);
     updateBadge(win);
   }
@@ -392,7 +471,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.7.4';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.8.0';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
@@ -426,6 +505,7 @@
   function scan(doc, win) {
     if (!doc || !doc.body) return;
     hookPostfunc(win);
+    wrapWysiwygSwitch(win);
 
     if (!hasUploader(doc)) return;
 
