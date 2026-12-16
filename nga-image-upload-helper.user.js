@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.9.0
+// @version      2.9.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持无弹窗批量删除附件
 // @author       -
 // @match        *://nga.cn/*
@@ -205,9 +205,16 @@
     return vv;
   }
 
+  function getEditorFrame(pf) {
+    try { return (pf && pf.o_wysiwyg_editor) || null; } catch (e) { return null; }
+  }
+
+  function isEditorOpen(pf) {
+    try { return !!(pf && pf.o_wysiwyg_editor_sw && pf.o_wysiwyg_editor_sw._open); } catch (e) { return false; }
+  }
+
   function sendEditorBootstrap(win, pf) {
-    let f;
-    try { f = pf && pf.o_wysiwyg_editor; } catch (e) { f = null; }
+    const f = getEditorFrame(pf);
     if (!f || !f.contentWindow) return false;
     let content = '';
     try { content = (pf.o_content && typeof pf.o_content.value === 'string') ? pf.o_content.value : ''; } catch (e) { content = ''; }
@@ -221,6 +228,13 @@
     } catch (e) { return false; }
   }
 
+  // 探测 iframe 里的编辑器是否已初始化：已初始化时 iframe 会回传 wysiwygEditorReciveContent
+  function probeEditor(pf) {
+    const f = getEditorFrame(pf);
+    if (!f || !f.contentWindow) return;
+    try { f.contentWindow.postMessage('returnContentToParent null null', '*'); } catch (e) { /* ignore */ }
+  }
+
   function hookWysiwygToggle(win) {
     let pf;
     try { pf = win.postfunc; } catch (e) { return; }
@@ -228,124 +242,184 @@
     if (!sw || sw.__ngaWysiwygHooked) return;
     sw.__ngaWysiwygHooked = true;
 
-    const state = { alive: false, tries: 0, timer: 0, lastSend: 0 };
+    const st = { alive: false, timer: 0, phase: 0, attempts: 0, startedAt: 0 };
 
-    // 只要收到同源 iframe 发来的任何消息，就认为可视化编辑器已正常启动
+    function stop() {
+      if (st.timer) {
+        try { clearTimeout(st.timer); } catch (e) { /* ignore */ }
+        st.timer = 0;
+      }
+    }
+
+    function schedule(fn, ms) {
+      stop();
+      st.timer = setTimeout(fn, ms);
+    }
+
+    function markAlive() {
+      if (st.alive) return;
+      st.alive = true;
+      stop();
+      log('可视化编辑器已就绪');
+    }
+
+    // 只有编辑器初始化后才会回传 wysiwygEditor* 消息，收到即认为可视化编辑器已正常启动
     try {
       win.addEventListener('message', function (e) {
         try {
-          const f = pf.o_wysiwyg_editor;
-          if (f && e.source === f.contentWindow) {
-            state.alive = true;
+          if (!isEditorOpen(pf)) return;
+          const data = typeof e.data === 'string' ? e.data : '';
+          // 只有编辑器初始化后才会回传这些消息；不能把 iframe 的任何消息都当成就绪
+          if (data.indexOf('wysiwygEditor') === 0) {
+            markAlive();
           }
         } catch (err) { /* ignore */ }
       });
     } catch (e) { /* ignore */ }
 
-    function stopWatch() {
-      if (state.timer) {
-        try { clearInterval(state.timer); } catch (e) { /* ignore */ }
-        state.timer = 0;
-      }
-    }
-
-    function startWatch() {
-      stopWatch();
-      state.alive = false;
-      state.tries = 0;
-      state.lastSend = 0;
-      const start = Date.now();
-      state.timer = setInterval(function () {
-        try {
-          if (!sw._open) { stopWatch(); return; }
-          if (state.alive) { stopWatch(); return; }
-          const f = pf.o_wysiwyg_editor;
-          if (!f || !f.src || f.src === 'about:blank') return;
-          const now = Date.now();
-          // 先给站点自身 onload 留 1.2 秒；之后每 1.5 秒补发一次，最多 5 次
-          if (now - start < 1200) return;
-          if (state.lastSend && now - state.lastSend < 1500) return;
-          if (state.tries >= 5) {
-            stopWatch();
-            log('可视化编辑器加载失败，已切回传统编辑器');
-            try { if (sw._open) sw.click(); } catch (e) { /* ignore */ }
-            return;
-          }
-          state.tries++;
-          state.lastSend = now;
+    // phase: 0=等 iframe 加载/稳定，1=已发探测等待回复，2=已补发初始化等待回复
+    function step() {
+      st.timer = 0;
+      try {
+        if (!isEditorOpen(pf)) { stop(); return; }
+        if (st.alive) { stop(); return; }
+        const f = getEditorFrame(pf);
+        if (!f) {
+          if (Date.now() - st.startedAt < 8000) schedule(step, 300); else stop();
+          return;
+        }
+        let src = '';
+        try { src = f.src || ''; } catch (e) { src = ''; }
+        if (!src || src === 'about:blank') {
+          if (Date.now() - st.startedAt < 10000) schedule(step, 300); else stop();
+          return;
+        }
+        if (st.phase === 0) {
+          st.phase = 1;
+          probeEditor(pf);
+          schedule(step, 700);
+          return;
+        }
+        if (st.phase === 1) {
+          // 探测无回应：站点 onload 的初始化消息可能丢了，由脚本补发一次
+          if (st.attempts >= 3) { stop(); log('可视化编辑器未响应，请手动点击“切换可视化编辑器”重试'); return; }
+          st.attempts++;
+          st.phase = 2;
           sendEditorBootstrap(win, pf);
-          log('可视化编辑器未响应，已重新发送正文（第 ' + state.tries + ' 次）');
-        } catch (err) { stopWatch(); }
-      }, 300);
+          log('可视化编辑器未响应，已补发正文（第 ' + st.attempts + ' 次）');
+          schedule(step, 1600);
+          return;
+        }
+        // phase === 2：补发后仍无回应，先重新探测再决定是否继续补发
+        st.phase = 1;
+        probeEditor(pf);
+        schedule(step, 700);
+      } catch (err) { stop(); }
     }
 
-    // iframe 加载完成后兜底检查一次：若站点 onload 没发出内容（白屏），立即补发
-    try {
-      const ed = pf.o_wysiwyg_editor;
-      if (ed && !ed.__ngaWysiwygLoadHooked) {
-        ed.__ngaWysiwygLoadHooked = true;
-        ed.addEventListener('load', function () {
-          setTimeout(function () {
-            try {
-              if (sw._open && !state.alive && ed.src && ed.src !== 'about:blank') {
-                state.tries++;
-                state.lastSend = Date.now();
-                sendEditorBootstrap(win, pf);
-                log('可视化编辑器加载后未响应，已补发正文');
-              }
-            } catch (e) { /* ignore */ }
-          }, 500);
-        });
-      }
-    } catch (e) { /* ignore */ }
+    function startCheck(delay) {
+      try { attachLoad(getEditorFrame(pf)); } catch (e) { /* ignore */ }
+      st.alive = false;
+      st.phase = 0;
+      st.attempts = 0;
+      st.startedAt = Date.now();
+      schedule(step, delay == null ? 300 : delay);
+    }
+
+    // iframe 加载完成后确认一次：若站点 onload 没发出初始化消息（白屏），由脚本补发
+    function attachLoad(ed) {
+      if (!ed || ed.__ngaWysiwygLoadHooked) return;
+      ed.__ngaWysiwygLoadHooked = true;
+      ed.addEventListener('load', function () {
+        try {
+          if (isEditorOpen(pf)) startCheck(450);
+        } catch (e) { /* ignore */ }
+      });
+    }
+    try { attachLoad(getEditorFrame(pf)); } catch (e) { /* ignore */ }
 
     // 捕获阶段监听点击，确保拿到切换前的状态
     sw.addEventListener('click', function () {
       try {
         if (!sw._open) {
-          // 即将打开：稍后站点处理器把 _open 置 1、src 设好后开始看门狗
+          // 即将打开：等站点处理器把 _open 置 1、src 设好后开始检查
           setTimeout(function () {
-            try { if (sw._open) startWatch(); } catch (e) { /* ignore */ }
+            try {
+              if (isEditorOpen(pf)) startCheck(350);
+            } catch (e) { /* ignore */ }
           }, 0);
         } else {
-          stopWatch();
-          state.alive = false;
+          stop();
+          st.alive = false;
         }
       } catch (e) { /* ignore */ }
     }, true);
+
+    // 页面可能已经自动切到可视化编辑器（脚本挂载前就触发了点击），补一次检查
+    try {
+      if (isEditorOpen(pf)) startCheck(450);
+    } catch (e) { /* ignore */ }
   }
 
   const CONFIRM_BYPASS_ATTR = 'data-nga-bypass-confirm';
+  const DIALOG_BYPASS_MS = 15000;
+  // 删除附件成功后站点会 alert('操作成功 图片缓存将在数分钟内删除')，这里一并静默
+  const DELETE_OK_ALERT_RE = /图片缓存.*删除|操作成功\s*图片缓存/;
+  const DELETE_RELATED_ALERT_RE = /删除|附件|操作成功|图片缓存/;
 
-  // 在页面上下文里包一层 window.confirm：批删期间直接放行，平时保持原行为
-  function installConfirmBypass(win) {
-    if (win.__ngaConfirmBypassInstalled) return;
-    win.__ngaConfirmBypassInstalled = true;
+  function isDialogBypassActive(win) {
+    try {
+      const v = win.document.documentElement.getAttribute(CONFIRM_BYPASS_ATTR);
+      if (!v) return false;
+      if (v === '1') return true;
+      return Number(v) > Date.now();
+    } catch (e) { return false; }
+  }
+
+  // 在页面上下文里包一层 window.confirm / window.alert：
+  // 批删期间 confirm 直接放行、alert 静默；平时只静默“删除附件成功”那一条提示
+  function installDialogBypass(win) {
+    if (win.__ngaDialogBypassInstalled) return;
+    win.__ngaDialogBypassInstalled = true;
     try {
       const doc = win.document;
       const s = doc.createElement('script');
-      s.textContent = '(function(){ if (window.__ngaConfirmBypassPage) return; window.__ngaConfirmBypassPage = 1;' +
-        ' var orig = window.confirm;' +
-        ' window.confirm = function(msg){' +
-        '  try { if (document.documentElement && document.documentElement.getAttribute("' + CONFIRM_BYPASS_ATTR + '") === "1") return true; } catch (e) {}' +
-        '  return orig ? orig.call(window, msg) : true;' +
-        ' }; })();';
+      s.textContent = '(function(){ if (window.__ngaDialogBypassPage) return; window.__ngaDialogBypassPage = 1;' +
+        ' var ATTR = "' + CONFIRM_BYPASS_ATTR + '";' +
+        ' var OK_RE = ' + DELETE_OK_ALERT_RE.toString() + ';' +
+        ' var DEL_RE = ' + DELETE_RELATED_ALERT_RE.toString() + ';' +
+        ' var active = function(){ try { var v = document.documentElement && document.documentElement.getAttribute(ATTR);' +
+        '  return !!(v && (v === "1" || Number(v) > Date.now())); } catch (e) { return false; } };' +
+        ' var oc = window.confirm;' +
+        ' window.confirm = function(msg){ if (active()) return true; return oc ? oc.call(window, msg) : true; };' +
+        ' var oa = window.alert;' +
+        ' window.alert = function(msg){ try { var s = String(msg);' +
+        '  if (OK_RE.test(s) || (active() && DEL_RE.test(s))) return; } catch (e) {} return oa ? oa.call(window, msg) : undefined; };' +
+        ' })();';
       (doc.head || doc.documentElement).appendChild(s);
       if (s.parentNode) s.parentNode.removeChild(s);
-    } catch (e) { /* CSP 等异常时退回直接改 confirm */ }
+    } catch (e) { /* CSP 等异常时退回直接改 confirm/alert */ }
     try {
-      if (!win.__ngaConfirmBypassDirect) {
-        win.__ngaConfirmBypassDirect = true;
-        const orig = win.confirm;
+      if (!win.__ngaDialogBypassDirect) {
+        win.__ngaDialogBypassDirect = true;
+        const origConfirm = win.confirm;
+        const origAlert = win.alert;
         win.confirm = function () {
-          try { if (win.document.documentElement.getAttribute(CONFIRM_BYPASS_ATTR) === '1') return true; } catch (e) { /* ignore */ }
-          return orig ? orig.apply(win, arguments) : true;
+          if (isDialogBypassActive(win)) return true;
+          return origConfirm ? origConfirm.apply(win, arguments) : true;
+        };
+        win.alert = function (msg) {
+          try {
+            const s = String(msg);
+            if (DELETE_OK_ALERT_RE.test(s) || (isDialogBypassActive(win) && DELETE_RELATED_ALERT_RE.test(s))) return undefined;
+          } catch (e) { /* ignore */ }
+          return origAlert ? origAlert.apply(win, arguments) : undefined;
         };
       }
     } catch (e) { /* ignore */ }
   }
 
-  // 批量删除已上传附件：不弹任何提示，静默点击站点自带的「删除附件」按钮
+  // 批量删除已上传附件：不弹任何提示（含删除成功后的 alert），静默点击站点自带的「删除附件」按钮
   function batchDeleteAttach(win) {
     const doc = win.document;
     let btns = [];
@@ -356,16 +430,22 @@
       log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
       return;
     }
-    installConfirmBypass(win);
+    installDialogBypass(win);
     const root = doc.documentElement;
-    try { root.setAttribute(CONFIRM_BYPASS_ATTR, '1'); } catch (e) { /* ignore */ }
+    // 删除是异步请求，站点会在回调里 alert 成功提示，所以放行窗口要覆盖整个请求过程
+    const until = Date.now() + DIALOG_BYPASS_MS;
+    try { root.setAttribute(CONFIRM_BYPASS_ATTR, String(until)); } catch (e) { /* ignore */ }
     try {
       btns.forEach(function (b) {
         try { b.click(); } catch (e) { /* ignore */ }
       });
-    } finally {
-      try { root.removeAttribute(CONFIRM_BYPASS_ATTR); } catch (e) { /* ignore */ }
-    }
+    } catch (e) { /* ignore */ }
+    setTimeout(function () {
+      try {
+        const v = root.getAttribute(CONFIRM_BYPASS_ATTR);
+        if (v && Number(v) <= Date.now()) root.removeAttribute(CONFIRM_BYPASS_ATTR);
+      } catch (e) { /* ignore */ }
+    }, DIALOG_BYPASS_MS + 100);
     log('已批量删除 ' + btns.length + ' 个附件');
   }
 
@@ -596,7 +676,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.9.0';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.9.1';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
@@ -631,6 +711,7 @@
     if (!doc || !doc.body) return;
     hookPostfunc(win);
     hookWysiwygToggle(win);
+    installDialogBypass(win);
 
     if (!hasUploader(doc)) return;
 
