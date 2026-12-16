@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.0
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
+// @version      2.14.1
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.0';
+  const SCRIPT_VERSION = '2.14.1';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -499,6 +499,166 @@
     try { return !!(pf && pf.o_wysiwyg_editor_sw && pf.o_wysiwyg_editor_sw._open); } catch (e) { return false; }
   }
 
+  // 判断一条 message 事件是否确实来自可视化编辑器 iframe：
+  // 优先比较 WindowProxy；沙箱包装导致引用不相等时退回比较 iframe src 的 origin。
+  function isEditorMessageSource(win, pf, e) {
+    const f = getEditorFrame(pf);
+    if (!f) return false;
+    let sameSource = true;
+    try {
+      if (e.source && f.contentWindow && e.source !== f.contentWindow) sameSource = false;
+    } catch (err) { sameSource = true; }
+    if (sameSource) return true;
+    try {
+      const src = f.src || '';
+      const srcOrigin = src ? new win.URL(src, win.location.href).origin : '';
+      return !!(srcOrigin && e.origin === srcOrigin);
+    } catch (err) { return false; }
+  }
+
+  // 编辑器 iframe 内部（img4.nga.cn / ubbeditor_v2）也会被 @match 命中。
+  // 这里做两件只属于编辑器内部的事，避免把发帖页/读帖页的扫描逻辑带进 iframe：
+  // 1) 防止站点每次 loadContentFromParentFrame 都重复 sceditor.create，产生多个编辑器实例；
+  // 2) 修正 SCEditor [size=130%] 回写时被换算成 px 再四舍五入的问题（130% -> 140% -> 150%）。
+  function isEditorShellDoc(win, doc) {
+    try {
+      if (!win || !doc) return false;
+      if (win.top === win) return false;
+      if (doc.getElementById('nbWysiwyg')) return true;
+      if (win.sceditor && typeof win.sceditor.create === 'function') return true;
+      const path = String((win.location && win.location.pathname) || '');
+      if (/\/ubbeditor/i.test(path)) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function notifyParentEditorReady(win) {
+    try {
+      if (win.parent && win.parent !== win) {
+        win.parent.postMessage('ngaAutoEditorReady null 1', '*');
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  // 保留 SCEditor 的 [size=...] 原值：内联 style.fontSize（如 130%）优先，
+  // 只有没有显式写法时才按原来的 px 换算兜底。
+  function patchEditorSizeFormat(win) {
+    try {
+      const sc = win.sceditor;
+      const fmts = sc && sc.formats && sc.formats.bbcode;
+      if (!fmts || typeof fmts.set !== 'function') return false;
+      if (fmts.__ngaSizePatched) return true;
+      fmts.__ngaSizePatched = true;
+      fmts.set('size', {
+        format: function (element, content) {
+          let fontSize = '';
+          try { fontSize = element && element.getAttribute ? (element.getAttribute('size') || '') : ''; } catch (e) { fontSize = ''; }
+          let size = '100%';
+          if (fontSize) {
+            size = fontSize;
+          } else {
+            let inline = '';
+            try { inline = element && element.style ? String(element.style.fontSize || '').trim() : ''; } catch (e) { inline = ''; }
+            if (inline) {
+              size = inline;
+            } else {
+              let computed = '';
+              try { computed = win.getComputedStyle(element).fontSize || ''; } catch (e) { computed = ''; }
+              if (computed && computed.indexOf('px') !== -1) {
+                let px = parseInt(computed, 10);
+                if (px > 20) px = 20;
+                if (px < 13) px = 13;
+                size = ((((px - 13) / ((19 - 13) / 5)) | 0) * 10 + 100) + '%';
+              } else if (computed) {
+                size = computed;
+              }
+            }
+          }
+          if (!size || size === '100%') return content;
+          return '[size=' + size + ']' + content + '[/size]';
+        }
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function installEditorShellFixes(win) {
+    try {
+      const doc = win.document;
+      if (!doc) return;
+      if (win.__ngaEditorShellPingHooked) {
+        if (!win.__ngaEditorShellPatched) {
+          try {
+            const sc = win.sceditor;
+            if (sc && typeof sc.create === 'function' && patchEditorSizeFormat(win)) {
+              // 如果编辑器已由站点先创建好，也通知父页面“已就绪”
+              const ta = doc.getElementById('nbWysiwyg');
+              if (ta && ta._sceditor) notifyParentEditorReady(win);
+            }
+          } catch (e) { /* ignore */ }
+        }
+        return;
+      }
+      win.__ngaEditorShellPingHooked = true;
+
+      // 回应父页面看门狗的 ping：区分“脚本在但编辑器尚未初始化”和“已就绪”
+      try {
+        win.addEventListener('message', function (e) {
+          try {
+            const d = typeof e.data === 'string' ? e.data : '';
+            if (d.indexOf('ngaAutoEditorPing') !== 0) return;
+            let ready = false;
+            try {
+              const ta = doc.getElementById('nbWysiwyg');
+              ready = !!(ta && ta._sceditor);
+            } catch (err) { ready = false; }
+            if (win.parent && win.parent !== win) {
+              win.parent.postMessage('ngaAutoEditorReady null ' + (ready ? '1' : '0'), '*');
+            }
+          } catch (err) { /* ignore */ }
+        });
+      } catch (e) { /* ignore */ }
+
+      let tries = 0;
+      const install = function () {
+        try {
+          const sc = win.sceditor;
+          if (!sc || typeof sc.create !== 'function') return false;
+          if (!sc.__ngaCreateGuarded) {
+            sc.__ngaCreateGuarded = true;
+            const origCreate = sc.create;
+            sc.create = function (textarea, options) {
+              let existing = null;
+              try { existing = textarea && textarea._sceditor; } catch (e) { existing = null; }
+              if (!existing) {
+                origCreate.apply(this, arguments);
+                try { existing = textarea && textarea._sceditor; } catch (e) { existing = null; }
+              }
+              // 无论新建还是复用已有实例，都通知父页面编辑器可用；
+              // 重复的 loadContentFromParentFrame 只复用实例，不再生成第二个工具栏/编辑区。
+              if (existing) notifyParentEditorReady(win);
+              return undefined;
+            };
+          }
+          patchEditorSizeFormat(win);
+          try {
+            const ta = doc.getElementById('nbWysiwyg');
+            if (ta && ta._sceditor) notifyParentEditorReady(win);
+          } catch (e) { /* ignore */ }
+          win.__ngaEditorShellPatched = true;
+          return true;
+        } catch (e) { return false; }
+      };
+      if (install()) return;
+      const iv = win.setInterval(function () {
+        tries++;
+        if (install() || tries > 40) {
+          try { win.clearInterval(iv); } catch (e) { /* ignore */ }
+        }
+      }, 150);
+    } catch (e) { /* ignore */ }
+  }
+
   // 按「内联 !important」写入 iframe 高度：
   // 站点回调只写普通内联样式，一旦页面/其它扩展存在 iframe { height: ... !important }，
   // 普通内联样式会被样式表覆盖，iframe 视觉高度不变；内部 SCEditor 读到的仍是旧高度，
@@ -558,19 +718,9 @@
           try { pf = win.postfunc; } catch (err) { return; }
           const f = getEditorFrame(pf);
           if (!f) return;
-          let sameSource = true;
-          try {
-            if (e.source && f.contentWindow && e.source !== f.contentWindow) sameSource = false;
-          } catch (err) { sameSource = true; }
-          if (!sameSource) {
-            // 某些脚本管理器沙箱里 WindowProxy 包装后引用可能不相等；
-            // 此时退回校验消息来源 origin 是否与编辑器 iframe 的 src 同源
-            try {
-              const src = f.src || '';
-              const srcOrigin = src ? new win.URL(src, win.location.href).origin : '';
-              if (!srcOrigin || e.origin !== srcOrigin) return;
-            } catch (err) { return; }
-          }
+          // 有些脚本管理器沙箱会包装 WindowProxy，引用可能不相等；
+          // 此时退回校验消息来源 origin 是否与编辑器 iframe 的 src 同源
+          if (!isEditorMessageSource(win, pf, e)) return;
           const parts = data.trim().split(/\s+/);
           const h = parseInt(parts[parts.length - 1], 10) || 0;
           if (h <= 0 || h > 5000) return;
@@ -585,6 +735,9 @@
     if (!f || !f.contentWindow) return false;
     let content = '';
     try { content = (pf.o_content && typeof pf.o_content.value === 'string') ? pf.o_content.value : ''; } catch (e) { content = ''; }
+    try {
+      if (!content && pf.o_focus_content && typeof pf.o_focus_content.value === 'string') content = pf.o_focus_content.value;
+    } catch (e) { /* ignore */ }
     let smiles = {};
     try { if (win.ubbcode && win.ubbcode.smiles) smiles = win.ubbcode.smiles; } catch (e) { smiles = {}; }
     try {
@@ -595,13 +748,6 @@
     } catch (e) { return false; }
   }
 
-  // 探测 iframe 里的编辑器是否已初始化：已初始化时 iframe 会回传 wysiwygEditorReciveContent
-  function probeEditor(pf) {
-    const f = getEditorFrame(pf);
-    if (!f || !f.contentWindow) return;
-    try { f.contentWindow.postMessage('returnContentToParent null null', '*'); } catch (e) { /* ignore */ }
-  }
-
   function hookWysiwygToggle(win) {
     let pf;
     try { pf = win.postfunc; } catch (e) { return; }
@@ -609,7 +755,7 @@
     if (!sw || sw.__ngaWysiwygHooked) return;
     sw.__ngaWysiwygHooked = true;
 
-    const st = { alive: false, timer: 0, phase: 0, attempts: 0, startedAt: 0 };
+    const st = { alive: false, timer: 0, attempts: 0, startedAt: 0, pingAt: 0, gotPong: false };
 
     function stop() {
       if (st.timer) {
@@ -630,21 +776,43 @@
       log('可视化编辑器已就绪');
     }
 
-    // 只有编辑器初始化后才会回传 wysiwygEditor* 消息，收到即认为可视化编辑器已正常启动
+    // 编辑器就绪信号：
+    // - 编辑器内部脚本在 sceditor.create 时回传 ngaAutoEditorReady；
+    // - 站点/编辑器自身回传 wysiwygEditor* 消息。
+    // 不再主动发送 returnContentToParent 探测，避免编辑器尚未初始化时在 iframe 内抛错，
+    // 或在正文加载完成前把空/旧内容写回父页面文本框。
     try {
       win.addEventListener('message', function (e) {
         try {
           if (!isEditorOpen(pf)) return;
           const data = typeof e.data === 'string' ? e.data : '';
-          // 只有编辑器初始化后才会回传这些消息；不能把 iframe 的任何消息都当成就绪
-          if (data.indexOf('wysiwygEditor') === 0) {
-            markAlive();
+          if (data.indexOf('wysiwygEditor') !== 0 && data.indexOf('ngaAutoEditorReady') !== 0) return;
+          if (!isEditorMessageSource(win, pf, e)) return;
+          if (data.indexOf('ngaAutoEditorReady') === 0) {
+            st.gotPong = true;
+            if (/\s0\s*$/.test(data)) {
+              // 编辑器内部脚本在，但站点初始化消息还没到：由父页面补发一次初始化
+              if (st.attempts < 3) {
+                st.attempts++;
+                sendEditorBootstrap(win, pf);
+                log('可视化编辑器未初始化，已补发正文（第 ' + st.attempts + ' 次）');
+              }
+            } else {
+              markAlive();
+            }
+            return;
           }
+          if (data.indexOf('wysiwygEditor') === 0) markAlive();
         } catch (err) { /* ignore */ }
       });
     } catch (e) { /* ignore */ }
 
-    // phase: 0=等 iframe 加载/稳定，1=已发探测等待回复，2=已补发初始化等待回复
+    function ping() {
+      const f = getEditorFrame(pf);
+      if (!f || !f.contentWindow) return;
+      try { f.contentWindow.postMessage('ngaAutoEditorPing null', '*'); } catch (e) { /* ignore */ }
+    }
+
     function step() {
       st.timer = 0;
       try {
@@ -661,36 +829,30 @@
           if (Date.now() - st.startedAt < 10000) schedule(step, 300); else stop();
           return;
         }
-        if (st.phase === 0) {
-          st.phase = 1;
-          probeEditor(pf);
-          schedule(step, 700);
+        const now = Date.now();
+        if (!st.gotPong || now - st.pingAt > 700) {
+          st.pingAt = now;
+          ping();
+        }
+        // 编辑器内部脚本不在（如被注入策略限制）时，只在 iframe 加载后等待 4 秒；
+        // 在的情形由 ping/pong 与 ready 消息快速结束。
+        if (now - st.startedAt > 6000) {
+          stop();
+          log('可视化编辑器未响应，请手动点击“切换可视化编辑器”重试');
           return;
         }
-        if (st.phase === 1) {
-          // 探测无回应：站点 onload 的初始化消息可能丢了，由脚本补发一次
-          if (st.attempts >= 3) { stop(); log('可视化编辑器未响应，请手动点击“切换可视化编辑器”重试'); return; }
-          st.attempts++;
-          st.phase = 2;
-          sendEditorBootstrap(win, pf);
-          log('可视化编辑器未响应，已补发正文（第 ' + st.attempts + ' 次）');
-          schedule(step, 1600);
-          return;
-        }
-        // phase === 2：补发后仍无回应，先重新探测再决定是否继续补发
-        st.phase = 1;
-        probeEditor(pf);
-        schedule(step, 700);
+        schedule(step, 300);
       } catch (err) { stop(); }
     }
 
     function startCheck(delay) {
       try { attachLoad(getEditorFrame(pf)); } catch (e) { /* ignore */ }
       st.alive = false;
-      st.phase = 0;
       st.attempts = 0;
       st.startedAt = Date.now();
-      schedule(step, delay == null ? 300 : delay);
+      st.pingAt = 0;
+      st.gotPong = false;
+      schedule(step, delay == null ? 250 : delay);
     }
 
     // iframe 加载完成后确认一次：若站点 onload 没发出初始化消息（白屏），由脚本补发
@@ -699,7 +861,7 @@
       ed.__ngaWysiwygLoadHooked = true;
       ed.addEventListener('load', function () {
         try {
-          if (isEditorOpen(pf)) startCheck(450);
+          if (isEditorOpen(pf)) startCheck(350);
         } catch (e) { /* ignore */ }
       });
     }
@@ -712,7 +874,7 @@
           // 即将打开：等站点处理器把 _open 置 1、src 设好后开始检查
           setTimeout(function () {
             try {
-              if (isEditorOpen(pf)) startCheck(350);
+              if (isEditorOpen(pf)) startCheck(250);
             } catch (e) { /* ignore */ }
           }, 0);
         } else {
@@ -724,7 +886,7 @@
 
     // 页面可能已经自动切到可视化编辑器（脚本挂载前就触发了点击），补一次检查
     try {
-      if (isEditorOpen(pf)) startCheck(450);
+      if (isEditorOpen(pf)) startCheck(350);
     } catch (e) { /* ignore */ }
   }
 
@@ -1797,6 +1959,11 @@
     let doc;
     try { doc = win.document; } catch (e) { return; }
     if (!doc || !doc.documentElement || doc.__ngaAutoUploadHooked) return;
+    // 可视化编辑器 iframe 内只安装编辑器自身修复，不运行发帖页/读帖页的扫描与 UI
+    if (isEditorShellDoc(win, doc)) {
+      installEditorShellFixes(win);
+      return;
+    }
     doc.__ngaAutoUploadHooked = true;
 
     let timer = 0;
