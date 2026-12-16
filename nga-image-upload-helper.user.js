@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.9.1
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持无弹窗批量删除附件
+// @version      2.10.0
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行无弹窗批量删除附件
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -364,7 +364,6 @@
   }
 
   const CONFIRM_BYPASS_ATTR = 'data-nga-bypass-confirm';
-  const DIALOG_BYPASS_MS = 15000;
   // 删除附件成功后站点会 alert('操作成功 图片缓存将在数分钟内删除')，这里一并静默
   const DELETE_OK_ALERT_RE = /图片缓存.*删除|操作成功\s*图片缓存/;
   const DELETE_RELATED_ALERT_RE = /删除|附件|操作成功|图片缓存/;
@@ -421,7 +420,235 @@
     } catch (e) { /* ignore */ }
   }
 
-  // 批量删除已上传附件：不弹任何提示（含删除成功后的 alert），静默点击站点自带的「删除附件」按钮
+  const DEL_QUEUE_KEY = 'nga-attach-del-queue-v1';
+  const DEL_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+  const DEL_TIMEOUT_MS = 10000;
+  const DEL_MAX_TRIES = 3;
+  const DEL_MAX_TOTAL_ATTEMPTS = 8;
+  const DEL_GONE_RE = /不存在|已删除|已被删除|已删除过|找不到|无效的附件|没有找到/;
+
+  function deleteTaskKey(task) {
+    const d = (task && task.data) || {};
+    return String(d.tid) + ':' + String(d.pid) + ':' + String(d.aid);
+  }
+
+  function sanitizeDeleteTask(task) {
+    const data = {};
+    const src = task.data || {};
+    for (const k in src) {
+      if (Object.prototype.hasOwnProperty.call(src, k)) data[k] = src[k];
+    }
+    return { url: String(task.url || ''), data: data, ts: task.ts || Date.now(), attempts: task.attempts || 0 };
+  }
+
+  function readDeleteQueue(win) {
+    try {
+      const raw = win.localStorage.getItem(DEL_QUEUE_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const now = Date.now();
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const t = arr[i];
+        if (!t || !t.url || !t.data || t.data.__lib !== 'del_attach') continue;
+        if (now - (t.ts || 0) > DEL_QUEUE_TTL_MS) continue;
+        out.push(sanitizeDeleteTask(t));
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+
+  function writeDeleteQueue(win, list) {
+    try {
+      if (!list || !list.length) win.localStorage.removeItem(DEL_QUEUE_KEY);
+      else win.localStorage.setItem(DEL_QUEUE_KEY, JSON.stringify(list.map(sanitizeDeleteTask)));
+    } catch (e) { /* ignore */ }
+  }
+
+  function enqueueDeleteTasks(win, tasks) {
+    const list = readDeleteQueue(win);
+    const seen = {};
+    for (let i = 0; i < list.length; i++) seen[deleteTaskKey(list[i])] = true;
+    let changed = false;
+    for (let i = 0; i < tasks.length; i++) {
+      const key = deleteTaskKey(tasks[i]);
+      if (seen[key]) continue;
+      seen[key] = true;
+      list.push(sanitizeDeleteTask(tasks[i]));
+      changed = true;
+    }
+    if (changed) writeDeleteQueue(win, list);
+  }
+
+  function markDeleteTaskAttempt(win, task) {
+    const list = readDeleteQueue(win);
+    const key = deleteTaskKey(task);
+    for (let i = 0; i < list.length; i++) {
+      if (deleteTaskKey(list[i]) === key) {
+        list[i].attempts = task.attempts || 0;
+        writeDeleteQueue(win, list);
+        return;
+      }
+    }
+  }
+
+  function removeDeleteTask(win, task) {
+    const key = deleteTaskKey(task);
+    const list = readDeleteQueue(win);
+    const next = list.filter(function (t) { return deleteTaskKey(t) !== key; });
+    if (next.length !== list.length) writeDeleteQueue(win, next);
+  }
+
+  function decodeResponseText(win, buf) {
+    let text = '';
+    try { text = new win.TextDecoder('utf-8').decode(buf); } catch (e) { text = ''; }
+    if (!text || text.indexOf('\uFFFD') !== -1) {
+      try {
+        const t2 = new win.TextDecoder('gb18030').decode(buf);
+        if (t2) text = t2;
+      } catch (e2) { /* ignore */ }
+    }
+    return text;
+  }
+
+  function parseDeleteResult(status, text) {
+    if (status < 200 || status >= 300) {
+      return { ok: false, retryable: status === 408 || status === 429 || status >= 500, message: 'HTTP ' + status };
+    }
+    let s = String(text || '').trim();
+    if (!s) return { ok: false, retryable: true, message: '空响应' };
+    s = s.replace(/^[\s\S]*?script_muti_get_var_store\s*=\s*/, '').replace(/;\s*$/, '').trim();
+    let obj = null;
+    try { obj = JSON.parse(s); } catch (e) { obj = null; }
+    if (!obj) {
+      try { obj = (new Function('return (' + s + ')'))(); } catch (e2) { obj = null; }
+    }
+    if (!obj || typeof obj !== 'object') {
+      return { ok: false, retryable: /<html|<!doctype|请稍候|加载中/i.test(s), message: '响应无法解析' };
+    }
+    if (obj.error) {
+      const msg = typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error);
+      if (DEL_GONE_RE.test(msg)) return { ok: true, gone: true, message: msg };
+      return { ok: false, retryable: false, message: msg || '服务器拒绝删除' };
+    }
+    if (obj.data !== undefined) {
+      return { ok: true, message: typeof obj.data === 'string' ? obj.data : '' };
+    }
+    return { ok: false, retryable: true, message: '响应缺少结果字段' };
+  }
+
+  function sendDeleteTask(win, task) {
+    const body = new win.URLSearchParams();
+    for (const k in task.data) {
+      if (Object.prototype.hasOwnProperty.call(task.data, k)) body.append(k, String(task.data[k]));
+    }
+    let ctrl = null;
+    try { ctrl = new win.AbortController(); } catch (e) { ctrl = null; }
+    const timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) { /* ignore */ } }, DEL_TIMEOUT_MS) : 0;
+    let p;
+    try {
+      p = win.fetch(task.url, {
+        method: 'POST',
+        credentials: 'include',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: body.toString(),
+        signal: ctrl ? ctrl.signal : undefined
+      });
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      return Promise.resolve({ ok: false, retryable: true, message: '请求创建失败' });
+    }
+    return p.then(function (resp) {
+      return resp.arrayBuffer().then(function (buf) {
+        return parseDeleteResult(resp.status, decodeResponseText(win, buf));
+      }, function () {
+        return { ok: false, retryable: true, message: '读取响应失败' };
+      });
+    }, function (err) {
+      const timeout = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
+      return { ok: false, retryable: true, message: timeout ? '请求超时' : '网络错误' };
+    }).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res;
+    });
+  }
+
+  function waitMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function runDeleteTask(win, task, opts) {
+    opts = opts || {};
+    const track = opts.trackStorage !== false;
+    const maxTries = opts.maxTries || DEL_MAX_TRIES;
+    let tries = 0;
+    function next() {
+      tries++;
+      task.attempts = (task.attempts || 0) + 1;
+      if (track) markDeleteTaskAttempt(win, task);
+      return sendDeleteTask(win, task).then(function (res) {
+        if (res.ok) {
+          if (track) removeDeleteTask(win, task);
+          return { ok: true, task: task, message: res.message || '' };
+        }
+        const canRetry = res.retryable &&
+          tries < maxTries &&
+          (task.attempts || 0) < DEL_MAX_TOTAL_ATTEMPTS &&
+          (Date.now() - (task.ts || Date.now())) < DEL_QUEUE_TTL_MS;
+        if (canRetry) {
+          return waitMs(tries === 1 ? 500 : 1500).then(next);
+        }
+        if (track) removeDeleteTask(win, task);
+        return { ok: false, task: task, message: res.message || '删除失败' };
+      });
+    }
+    return next();
+  }
+
+  function findAttachRow(btn) {
+    let el = btn;
+    try {
+      while (el && el.nodeType === 1) {
+        if (el.classList && el.classList.contains('row2c1')) return el;
+        el = el.parentNode;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function restoreDetachedRow(info) {
+    if (!info || !info.row || !info.parent) return;
+    if (info.row.parentNode) return;
+    let ref = info.next;
+    while (ref && ref.parentNode !== info.parent) ref = ref.nextSibling;
+    try { info.parent.insertBefore(info.row, ref || null); } catch (e) {
+      try { info.parent.appendChild(info.row); } catch (e2) { /* ignore */ }
+    }
+  }
+
+  function markRowPending(row) {
+    if (!row) return;
+    try {
+      row.setAttribute('data-nga-deleting', '1');
+      row.style.opacity = '0.45';
+      const b = row.querySelector('button.deleteAttach');
+      if (b) { b.disabled = true; b.style.cursor = 'wait'; }
+    } catch (e) { /* ignore */ }
+  }
+
+  function clearRowPending(row) {
+    if (!row) return;
+    try {
+      row.removeAttribute('data-nga-deleting');
+      row.style.opacity = '';
+      const b = row.querySelector('button.deleteAttach');
+      if (b) { b.disabled = false; b.style.cursor = ''; }
+    } catch (e) { /* ignore */ }
+  }
+
+  // 批量删除已上传附件：拦截站点的删除请求改为并行 fetch(keepalive)，不再走站点串行队列
   function batchDeleteAttach(win) {
     const doc = win.document;
     let btns = [];
@@ -432,23 +659,179 @@
       log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
       return;
     }
+    if (win.__ngaBatchDeleteRunning) {
+      log('附件正在删除中，请稍候');
+      return;
+    }
+    const nuke = win.__NUKE;
+    if (!nuke || typeof nuke.doPost !== 'function') {
+      log('未找到站点删除接口，无法批量删除');
+      return;
+    }
+
+    const items = [];
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (!b || b.disabled) continue;
+      const row = findAttachRow(b);
+      if (!row || !row.parentNode) continue;
+      if (row.getAttribute('data-nga-deleting') === '1') continue;
+      items.push({ btn: b, row: row, parent: row.parentNode, next: row.nextSibling });
+    }
+    if (!items.length) {
+      log('没有可删除的附件');
+      return;
+    }
+
     installDialogBypass(win);
     const root = doc.documentElement;
-    // 删除是异步请求，站点会在回调里 alert 成功提示，所以放行窗口要覆盖整个请求过程
-    const until = Date.now() + DIALOG_BYPASS_MS;
-    try { root.setAttribute(CONFIRM_BYPASS_ATTR, String(until)); } catch (e) { /* ignore */ }
+    const origDoPost = nuke.doPost;
+    let capture = null;
+    const tasks = [];
     try {
-      btns.forEach(function (b) {
-        try { b.click(); } catch (e) { /* ignore */ }
+      nuke.doPost = function (req) {
+        try {
+          let rawUrl = null;
+          let rawData = null;
+          if (req) {
+            if (typeof req.u === 'string' && req.a && typeof req.a === 'object') {
+              rawUrl = req.u;
+              rawData = req.a;
+            } else if (req.u && typeof req.u === 'object' && req.u.a && typeof req.u.a === 'object') {
+              rawUrl = req.u.u;
+              rawData = req.u.a;
+            }
+          }
+          if (rawData && rawData.__lib === 'del_attach' && rawData.__act === 'del_attach') {
+            let url = '';
+            try { url = new win.URL(String(rawUrl || ''), win.location.href).href; } catch (e) { url = String(rawUrl || ''); }
+            const data = {};
+            for (const k in rawData) {
+              if (Object.prototype.hasOwnProperty.call(rawData, k)) data[k] = rawData[k];
+            }
+            const task = { url: url, data: data, ts: Date.now(), attempts: 0 };
+            task.rowInfo = capture;
+            tasks.push(task);
+            return undefined;
+          }
+        } catch (e) { /* ignore */ }
+        return origDoPost.apply(this, arguments);
+      };
+      try { root.setAttribute(CONFIRM_BYPASS_ATTR, String(Date.now() + 10000)); } catch (e) { /* ignore */ }
+      for (let i = 0; i < items.length; i++) {
+        capture = items[i];
+        try { items[i].btn.click(); } catch (e) { /* ignore */ }
+      }
+      capture = null;
+    } finally {
+      capture = null;
+      try { nuke.doPost = origDoPost; } catch (e) { /* ignore */ }
+      try { root.removeAttribute(CONFIRM_BYPASS_ATTR); } catch (e) { /* ignore */ }
+    }
+    if (!tasks.length) {
+      log('未能获取删除请求参数，批量删除已取消');
+      return;
+    }
+
+    // 站点处理器点击时会立即移除行；这里把行恢复并标记为“删除中”，等服务器确认后再真正移除
+    for (let i = items.length - 1; i >= 0; i--) {
+      restoreDetachedRow(items[i]);
+    }
+    for (let i = 0; i < items.length; i++) {
+      let owned = false;
+      for (let j = 0; j < tasks.length; j++) {
+        if (tasks[j].rowInfo === items[i]) { owned = true; break; }
+      }
+      if (!owned) clearRowPending(items[i].row);
+    }
+    for (let i = 0; i < tasks.length; i++) {
+      markRowPending(tasks[i].rowInfo && tasks[i].rowInfo.row);
+    }
+
+    // 先落盘再发请求：页面关闭后下次打开 NGA 会自动续传剩余任务
+    enqueueDeleteTasks(win, tasks);
+
+    win.__ngaBatchDeleteRunning = true;
+    const delBtn = doc.getElementById(DEL_BTN_ID);
+    let remaining = tasks.length;
+    let okCount = 0;
+    let failCount = 0;
+    let lastErr = '';
+    const refresh = function () {
+      if (delBtn) delBtn.textContent = '删除中 ' + (tasks.length - remaining) + '/' + tasks.length;
+    };
+    refresh();
+    log('开始并行删除 ' + tasks.length + ' 个附件（keepalive，关闭页面不阻塞）');
+
+    Promise.all(tasks.map(function (task) {
+      return runDeleteTask(win, task, { trackStorage: true }).then(function (res) {
+        const info = task.rowInfo;
+        remaining--;
+        if (res.ok) {
+          okCount++;
+          if (info && info.row && info.row.parentNode) {
+            try { info.row.parentNode.removeChild(info.row); } catch (e) { /* ignore */ }
+          }
+        } else {
+          failCount++;
+          lastErr = res.message || lastErr;
+          if (info && info.row) {
+            restoreDetachedRow(info);
+            clearRowPending(info.row);
+            try {
+              info.row.style.outline = '1px solid #e74c3c';
+              const b = info.row.querySelector('button.deleteAttach');
+              if (b) b.title = '删除失败：' + (res.message || '未知错误') + '（可再次点击重试）';
+            } catch (e) { /* ignore */ }
+          }
+        }
+        refresh();
       });
-    } catch (e) { /* ignore */ }
+    })).then(function () {
+      win.__ngaBatchDeleteRunning = false;
+      if (delBtn) {
+        delBtn.textContent = failCount ? ('批量删除：成功' + okCount + ' 失败' + failCount) : '批量删除附件';
+        delBtn.title = failCount ? ('部分附件删除失败：' + lastErr) : '一键静默删除当前已上传的全部附件';
+        if (failCount) {
+          setTimeout(function () {
+            try {
+              if (delBtn.textContent.indexOf('批量删除：') === 0) {
+                delBtn.textContent = '批量删除附件';
+                delBtn.title = '一键静默删除当前已上传的全部附件';
+              }
+            } catch (e) { /* ignore */ }
+          }, 6000);
+        }
+      }
+      log('批量删除完成：成功 ' + okCount + ' 个' + (failCount ? '，失败 ' + failCount + ' 个（' + lastErr + '）' : ''));
+    });
+  }
+
+  // 续传上次关闭页面时未完成的删除任务
+  function resumePendingDeletes(win) {
+    if (win.__ngaBatchDeleteRunning || win.__ngaResumeDeleting) return;
+    const list = readDeleteQueue(win);
+    if (!list.length) return;
+    win.__ngaResumeDeleting = true;
+    log('发现上次未完成的附件删除任务 ' + list.length + ' 个，正在后台续传');
+    Promise.all(list.map(function (task) {
+      return runDeleteTask(win, task, { trackStorage: true, maxTries: DEL_MAX_TRIES }).then(function (res) {
+        if (res.ok) log('续传删除附件成功（aid=' + task.data.aid + '）');
+        else log('续传删除附件失败（aid=' + task.data.aid + '）：' + res.message);
+      });
+    })).then(function () {
+      win.__ngaResumeDeleting = false;
+      log('上次未完成的附件删除任务已处理完毕');
+    });
+  }
+
+  function scheduleResumeDeletes(win) {
+    try { if (win.top !== win) return; } catch (e) { return; }
+    if (win.__ngaResumeScheduled) return;
+    win.__ngaResumeScheduled = true;
     setTimeout(function () {
-      try {
-        const v = root.getAttribute(CONFIRM_BYPASS_ATTR);
-        if (v && Number(v) <= Date.now()) root.removeAttribute(CONFIRM_BYPASS_ATTR);
-      } catch (e) { /* ignore */ }
-    }, DIALOG_BYPASS_MS + 100);
-    log('已批量删除 ' + btns.length + ' 个附件');
+      try { resumePendingDeletes(win); } catch (e) { /* ignore */ }
+    }, 1200);
   }
 
   function fireChange(el) {
@@ -678,7 +1061,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.9.1';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.10.0';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
@@ -758,6 +1141,7 @@
 
     safeScan(doc, win);
     hookFrames();
+    scheduleResumeDeletes(win);
 
     try {
       const MO = win.MutationObserver;
