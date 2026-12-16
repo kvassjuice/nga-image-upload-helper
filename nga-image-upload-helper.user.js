@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.10.1
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行无弹窗批量删除附件
+// @version      2.11.0
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行批量删除附件（二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -73,6 +73,51 @@
   function log() {
     try {
       console.log.apply(console, ['%c[NGA上传选项]', 'color:#3a8ee6;font-weight:bold'].concat([].slice.call(arguments)));
+    } catch (e) { /* ignore */ }
+  }
+
+  const TOAST_STACK_ID = 'nga-auto-toast-stack';
+  const TOAST_COLORS = { success: '#2ecc71', error: '#e74c3c', warn: '#f39c12', info: '#3a8ee6' };
+
+  // 非阻断式轻量消息条：自动消失，不打断操作
+  function showToast(win, msg, type) {
+    try {
+      const doc = win.document;
+      if (!doc || !doc.body) return;
+      let stack = doc.getElementById(TOAST_STACK_ID);
+      if (!stack) {
+        stack = doc.createElement('div');
+        stack.id = TOAST_STACK_ID;
+        stack.style.cssText = 'position:fixed;left:50%;top:16px;transform:translateX(-50%);' +
+          'z-index:2147483600;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;';
+        doc.body.appendChild(stack);
+      }
+      const color = TOAST_COLORS[type] || TOAST_COLORS.info;
+      const item = doc.createElement('div');
+      item.className = 'nga-auto-toast';
+      item.setAttribute('role', 'status');
+      item.textContent = String(msg == null ? '' : msg);
+      item.style.cssText = [
+        'padding:7px 14px', 'border-radius:6px', 'border-left:4px solid ' + color,
+        'background:rgba(0,0,0,.82)', 'color:#fff',
+        'font:13px/1.6 "Microsoft YaHei",sans-serif',
+        'box-shadow:0 3px 12px rgba(0,0,0,.28)', 'max-width:min(80vw,560px)',
+        'white-space:pre-wrap', 'transition:opacity .25s,transform .25s',
+        'opacity:1', 'transform:translateY(0)', 'pointer-events:auto'
+      ].join(';');
+      stack.appendChild(item);
+      while (stack.children.length > 4) {
+        try { stack.removeChild(stack.firstChild); } catch (e) { break; }
+      }
+      setTimeout(function () {
+        try {
+          item.style.opacity = '0';
+          item.style.transform = 'translateY(-6px)';
+          setTimeout(function () {
+            try { if (item.parentNode) item.parentNode.removeChild(item); } catch (e) { /* ignore */ }
+          }, 300);
+        } catch (e) { /* ignore */ }
+      }, 3600);
     } catch (e) { /* ignore */ }
   }
 
@@ -403,10 +448,13 @@
   }
 
   // 在页面上下文里包一层 window.confirm / window.alert：
-  // 批删期间 confirm 直接放行、alert 静默；平时只静默“删除附件成功”那一条提示
+  // 批删期间 confirm 直接放行；删除相关 alert 改为非阻断式消息条
   function installDialogBypass(win) {
     if (win.__ngaDialogBypassInstalled) return;
     win.__ngaDialogBypassInstalled = true;
+    try {
+      win.__ngaAutoToastBridge = function (msg, type) { showToast(win, msg, type); };
+    } catch (e) { /* ignore */ }
     try {
       const doc = win.document;
       const s = doc.createElement('script');
@@ -420,7 +468,10 @@
         ' window.confirm = function(msg){ if (active()) return true; return oc ? oc.call(window, msg) : true; };' +
         ' var oa = window.alert;' +
         ' window.alert = function(msg){ try { var s = String(msg);' +
-        '  if (OK_RE.test(s) || (active() && DEL_RE.test(s))) return; } catch (e) {} return oa ? oa.call(window, msg) : undefined; };' +
+        '  if (OK_RE.test(s) || (active() && DEL_RE.test(s))) {' +
+        '   try { if (typeof window.__ngaAutoToastBridge === "function") window.__ngaAutoToastBridge(s, OK_RE.test(s) ? "success" : "error"); } catch (e2) {}' +
+        '   return;' +
+        '  } } catch (e) {} return oa ? oa.call(window, msg) : undefined; };' +
         ' })();';
       (doc.head || doc.documentElement).appendChild(s);
       if (s.parentNode) s.parentNode.removeChild(s);
@@ -437,7 +488,14 @@
         win.alert = function (msg) {
           try {
             const s = String(msg);
-            if (DELETE_OK_ALERT_RE.test(s) || (isDialogBypassActive(win) && DELETE_RELATED_ALERT_RE.test(s))) return undefined;
+            if (DELETE_OK_ALERT_RE.test(s)) {
+              showToast(win, s, 'success');
+              return undefined;
+            }
+            if (isDialogBypassActive(win) && DELETE_RELATED_ALERT_RE.test(s)) {
+              showToast(win, s, 'error');
+              return undefined;
+            }
           } catch (e) { /* ignore */ }
           return origAlert ? origAlert.apply(win, arguments) : undefined;
         };
@@ -682,15 +740,18 @@
     } catch (e) { btns = []; }
     if (!btns.length) {
       log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
+      showToast(win, '没有可批量删除的附件（只有已发布主题的附件支持删除）', 'warn');
       return;
     }
     if (win.__ngaBatchDeleteRunning) {
       log('附件正在删除中，请稍候');
+      showToast(win, '附件正在删除中，请稍候', 'info');
       return;
     }
     const nuke = win.__NUKE;
     if (!nuke || typeof nuke.doPost !== 'function') {
       log('未找到站点删除接口，无法批量删除');
+      showToast(win, '未找到站点删除接口，无法批量删除', 'error');
       return;
     }
 
@@ -705,6 +766,18 @@
     }
     if (!items.length) {
       log('没有可删除的附件');
+      showToast(win, '没有可删除的附件', 'warn');
+      return;
+    }
+
+    // 删除前二次确认：可取消，未确认不发送任何删除请求
+    let confirmed = false;
+    try {
+      confirmed = win.confirm('确定要删除当前已上传的 ' + items.length + ' 个附件吗？\n删除后无法恢复。');
+    } catch (e) { confirmed = false; }
+    if (!confirmed) {
+      log('已取消批量删除');
+      showToast(win, '已取消删除附件', 'info');
       return;
     }
 
@@ -755,6 +828,7 @@
     }
     if (!tasks.length) {
       log('未能获取删除请求参数，批量删除已取消');
+      showToast(win, '删除失败：未能获取删除请求参数', 'error');
       return;
     }
 
@@ -815,19 +889,22 @@
     })).then(function () {
       win.__ngaBatchDeleteRunning = false;
       if (delBtn) {
-        delBtn.textContent = failCount ? ('批量删除：成功' + okCount + ' 失败' + failCount) : '批量删除附件';
-        delBtn.title = failCount ? ('部分附件删除失败：' + lastErr) : '一键静默删除当前已上传的全部附件';
-        if (failCount) {
-          setTimeout(function () {
-            try {
-              if (delBtn.textContent.indexOf('批量删除：') === 0) {
-                delBtn.textContent = '批量删除附件';
-                delBtn.title = '一键静默删除当前已上传的全部附件';
-              }
-            } catch (e) { /* ignore */ }
-          }, 6000);
-        }
+        delBtn.textContent = '批量删除附件';
+        delBtn.title = '一键静默删除当前已上传的全部附件';
       }
+      let summary;
+      let toastType;
+      if (failCount === 0) {
+        summary = '已成功删除 ' + okCount + ' 个附件';
+        toastType = 'success';
+      } else if (okCount === 0) {
+        summary = '删除失败：' + failCount + ' 个附件未删除' + (lastErr ? '（' + lastErr + '）' : '');
+        toastType = 'error';
+      } else {
+        summary = '删除完成：成功 ' + okCount + ' 个，失败 ' + failCount + ' 个' + (lastErr ? '（' + lastErr + '）' : '');
+        toastType = 'error';
+      }
+      showToast(win, summary, toastType);
       log('批量删除完成：成功 ' + okCount + ' 个' + (failCount ? '，失败 ' + failCount + ' 个（' + lastErr + '）' : ''));
     });
   }
@@ -839,13 +916,26 @@
     if (!list.length) return;
     win.__ngaResumeDeleting = true;
     log('发现上次未完成的附件删除任务 ' + list.length + ' 个，正在后台续传');
+    let okCount = 0;
+    let failCount = 0;
+    let lastErr = '';
     Promise.all(list.map(function (task) {
       return runDeleteTask(win, task, { trackStorage: true, maxTries: DEL_MAX_TRIES }).then(function (res) {
-        if (res.ok) log('续传删除附件成功（aid=' + task.data.aid + '）');
-        else log('续传删除附件失败（aid=' + task.data.aid + '）：' + res.message);
+        if (res.ok) {
+          okCount++;
+          log('续传删除附件成功（aid=' + task.data.aid + '）');
+        } else {
+          failCount++;
+          lastErr = res.message || lastErr;
+          log('续传删除附件失败（aid=' + task.data.aid + '）：' + res.message);
+        }
       });
     })).then(function () {
       win.__ngaResumeDeleting = false;
+      const summary = failCount === 0
+        ? ('已续传删除 ' + okCount + ' 个附件')
+        : ('续传删除完成：成功 ' + okCount + ' 个，失败 ' + failCount + ' 个' + (lastErr ? '（' + lastErr + '）' : ''));
+      showToast(win, summary, failCount ? 'error' : 'success');
       log('上次未完成的附件删除任务已处理完毕');
     });
   }
@@ -1086,7 +1176,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.10.1';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.11.0';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
