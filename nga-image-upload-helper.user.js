@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.10.0
+// @version      2.10.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行无弹窗批量删除附件
 // @author       -
 // @match        *://nga.cn/*
@@ -213,6 +213,31 @@
 
   function isEditorOpen(pf) {
     try { return !!(pf && pf.o_wysiwyg_editor_sw && pf.o_wysiwyg_editor_sw._open); } catch (e) { return false; }
+  }
+
+  // 兜底处理可视化编辑器的「切换编辑区域大小」(setheight)：
+  // 站点父页面在 wysiwygEditorReciveHeight 回调里会校验 iframe origin 是否等于 __IMG_BASE，
+  // 两者不一致（如编辑器 iframe 换了域名/协议）时高度消息会被直接丢弃，按钮看起来就失效了。
+  function installEditorHeightFallback(win) {
+    if (win.__ngaEditorHeightHooked) return;
+    win.__ngaEditorHeightHooked = true;
+    try {
+      win.addEventListener('message', function (e) {
+        try {
+          const data = typeof e.data === 'string' ? e.data : '';
+          if (data.indexOf('wysiwygEditorReciveHeight') !== 0) return;
+          let pf;
+          try { pf = win.postfunc; } catch (err) { return; }
+          const f = getEditorFrame(pf);
+          if (!f) return;
+          try { if (e.source && f.contentWindow && e.source !== f.contentWindow) return; } catch (err) { /* ignore */ }
+          const parts = data.trim().split(/\s+/);
+          const h = parseInt(parts[parts.length - 1], 10) || 0;
+          if (h <= 0 || h > 5000) return;
+          f.style.height = h + 'px';
+        } catch (err) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
   }
 
   function sendEditorBootstrap(win, pf) {
@@ -1061,7 +1086,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.10.0';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.10.1';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
@@ -1096,6 +1121,7 @@
     if (!doc || !doc.body) return;
     hookPostfunc(win);
     hookWysiwygToggle(win);
+    installEditorHeightFallback(win);
     installDialogBypass(win);
 
     if (!hasUploader(doc)) return;
