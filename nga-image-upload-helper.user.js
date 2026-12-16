@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.1
+// @version      2.14.2
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.1';
+  const SCRIPT_VERSION = '2.14.2';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -582,6 +582,51 @@
     } catch (e) { return false; }
   }
 
+  // 修正「切换编辑区域大小」(setheight) 的首次点击失效：
+  // 站点原逻辑用 this.height() > 600（SCEditor 容器高度）决定发送 500 还是 800。
+  // 当 iframe 初始高度仍是 50em（例如站点初始 height 消息在脚本就绪前丢失/被 origin 校验拒绝），
+  // 或容器高度与 iframe 视口高度不一致时，会一直算出同一个目标高度，点按钮看起来没反应。
+  // 编辑器内部脚本直接按 iframe 视口实际高度决定相反档位，并显式向父页面发送高度消息。
+  function patchEditorSetHeight(win) {
+    try {
+      const sc = win.sceditor;
+      if (!sc || !sc.command || typeof sc.command.set !== 'function') return false;
+      if (sc.__ngaSetHeightPatched) return true;
+      sc.__ngaSetHeightPatched = true;
+
+      function currentViewportHeight(inst) {
+        let h = 0;
+        try { h = win.innerHeight || 0; } catch (e) { h = 0; }
+        if (!h) {
+          try { h = (win.document && win.document.documentElement && win.document.documentElement.clientHeight) || 0; } catch (e) { h = 0; }
+        }
+        if (!h && inst && typeof inst.height === 'function') {
+          try { h = inst.height() || 0; } catch (e) { h = 0; }
+        }
+        return h;
+      }
+
+      function toggleHeight(inst) {
+        const cur = currentViewportHeight(inst);
+        // 当前高度大于 600 则收缩到 500，否则展开到 800；始终与当前视口高度相反
+        const target = cur > 600 ? 500 : 800;
+        try {
+          if (win.parent && win.parent !== win) {
+            let origin = '*';
+            try { if (win._ORIGIN) origin = win._ORIGIN; } catch (e) { /* ignore */ }
+            win.parent.postMessage('wysiwygEditorReciveHeight null ' + target, origin);
+          }
+        } catch (e) { /* ignore */ }
+      }
+
+      sc.command.set('setheight', {
+        exec: function () { toggleHeight(this); },
+        txtExec: function () { toggleHeight(this); }
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
   function installEditorShellFixes(win) {
     try {
       const doc = win.document;
@@ -641,6 +686,7 @@
             };
           }
           patchEditorSizeFormat(win);
+          patchEditorSetHeight(win);
           try {
             const ta = doc.getElementById('nbWysiwyg');
             if (ta && ta._sceditor) notifyParentEditorReady(win);
