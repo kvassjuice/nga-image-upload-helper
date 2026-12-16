@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.11.1
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行批量删除附件（二次确认 + 消息条提示）
+// @version      2.12.0
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -39,6 +39,13 @@
   const PANEL_ID = 'nga-auto-upload-panel';
   const FOLD_BTN_ID = 'nga-auto-fold-btn';
   const DEL_BTN_ID = 'nga-auto-del-btn';
+  const SELECT_ALL_WRAP_ID = 'nga-auto-select-all-wrap';
+  const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
+  const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
+  const DEL_CHECK_CLASS = 'nga-auto-del-check';
+  const SCRIPT_VERSION = '2.12.0';
+  const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
+  const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
   // NGA 附件行的压缩单选框：name=attachment_file<随机数>_auto_size
   // value: 0=不压缩(原图) 1=自动压缩 5=压缩(pngquant) 8=转webp
@@ -659,6 +666,9 @@
   }
 
   function sendDeleteTask(win, task) {
+    if (typeof win.fetch !== 'function') {
+      return Promise.resolve({ ok: false, retryable: false, message: '浏览器不支持 fetch' });
+    }
     const body = new win.URLSearchParams();
     for (const k in task.data) {
       if (Object.prototype.hasOwnProperty.call(task.data, k)) body.append(k, String(task.data[k]));
@@ -729,9 +739,12 @@
 
   function findAttachRow(btn) {
     let el = btn;
+    let list = null;
+    try { list = btn && btn.closest ? btn.closest('#uploadedattach') : null; } catch (e) { list = null; }
     try {
       while (el && el.nodeType === 1) {
         if (el.classList && el.classList.contains('row2c1')) return el;
+        if (list && el.parentNode === list) return el;
         el = el.parentNode;
       }
     } catch (e) { /* ignore */ }
@@ -753,8 +766,15 @@
     try {
       row.setAttribute('data-nga-deleting', '1');
       row.style.opacity = '0.45';
+      row.style.outline = '';
       const b = row.querySelector('button.deleteAttach');
-      if (b) { b.disabled = true; b.style.cursor = 'wait'; }
+      if (b) {
+        b.disabled = true;
+        b.style.cursor = 'wait';
+        if (/^删除失败/.test(b.title || '')) b.title = '点击删除该附件';
+      }
+      const cb = row.__ngaDelCheck;
+      if (cb) cb.disabled = true;
     } catch (e) { /* ignore */ }
   }
 
@@ -764,27 +784,211 @@
       row.removeAttribute('data-nga-deleting');
       row.style.opacity = '';
       const b = row.querySelector('button.deleteAttach');
-      if (b) { b.disabled = false; b.style.cursor = ''; }
+      if (b) {
+        b.disabled = false;
+        b.style.cursor = '';
+      }
     } catch (e) { /* ignore */ }
+  }
+
+  function clearRowFailure(row) {
+    if (!row) return;
+    try {
+      row.style.outline = '';
+      const b = row.querySelector('button.deleteAttach');
+      if (b && /^删除失败/.test(b.title || '')) b.title = '点击删除该附件';
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---------- 附件勾选（只批量删除勾选项） ----------
+
+  function getDeletableRows(doc) {
+    const rows = [];
+    let wrap;
+    try { wrap = doc.getElementById('uploadedattach'); } catch (e) { return rows; }
+    if (!wrap) return rows;
+    let buttons;
+    try { buttons = wrap.querySelectorAll('button.deleteAttach'); } catch (e) { return rows; }
+    for (let i = 0; i < buttons.length; i++) {
+      const row = findAttachRow(buttons[i]);
+      if (row && rows.indexOf(row) === -1) rows.push(row);
+    }
+    return rows;
+  }
+
+  function rowDelIdentity(row) {
+    let img = '';
+    let txt = '';
+    try {
+      const im = row.querySelector('img');
+      img = im ? (im.getAttribute('src') || '') : '';
+    } catch (e) { /* ignore */ }
+    try { txt = (row.textContent || '').replace(/\s+/g, ' ').slice(0, 120); } catch (e2) { /* ignore */ }
+    return img + '|' + txt;
+  }
+
+  function ensureRowCheckbox(win, doc, row) {
+    const identity = rowDelIdentity(row);
+    let cb = row.__ngaDelCheck;
+    if (!cb || cb.nodeType !== 1 || cb.parentNode !== row) {
+      try {
+        cb = doc.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = DEL_CHECK_CLASS;
+        cb.setAttribute('data-nga-auto-upload', 'del-check');
+        cb.setAttribute('aria-label', '选择该附件');
+        cb.title = '勾选后点击右下角「批量删除所选」仅删除选中的附件';
+        cb.style.cssText = 'position:absolute;left:3px;top:3px;width:16px;height:16px;margin:0;z-index:2;cursor:pointer;accent-color:#3a8ee6;';
+        row.appendChild(cb);
+        row.__ngaDelCheck = cb;
+        row.__ngaDelIdentity = identity;
+        if (!row.style.position) row.style.position = 'relative';
+        cb.addEventListener('click', function (e) {
+          try { e.stopPropagation(); } catch (err) { /* ignore */ }
+        });
+        cb.addEventListener('change', function () {
+          try {
+            if (win.__ngaBatchDeleteRunning) {
+              cb.checked = !!row.__ngaDelWasChecked;
+              return;
+            }
+            if (cb.checked) clearRowFailure(row);
+            updateSelectionUI(win, doc);
+          } catch (err) { /* ignore */ }
+        });
+        cb.addEventListener('click', function () {
+          try { row.__ngaDelWasChecked = cb.checked; } catch (err) { /* ignore */ }
+        });
+        row.__ngaDelWasChecked = cb.checked;
+      } catch (e) {
+        return null;
+      }
+    } else if (row.__ngaDelIdentity !== identity) {
+      // 站点复用附件行（例如上传排队行转正式附件）：重置勾选，避免误删新附件
+      row.__ngaDelIdentity = identity;
+      cb.checked = false;
+      row.__ngaDelWasChecked = false;
+    }
+    return cb;
+  }
+
+  function syncAttachmentSelection(win, doc) {
+    let rows = [];
+    try { rows = getDeletableRows(doc); } catch (e) { rows = []; }
+    const rowSet = new Set(rows);
+    let existing = [];
+    try { existing = doc.querySelectorAll('input.' + DEL_CHECK_CLASS); } catch (e) { existing = []; }
+    for (let i = 0; i < existing.length; i++) {
+      const cb = existing[i];
+      const row = cb.parentNode;
+      if (!row || !rowSet.has(row)) {
+        try { if (row && row.__ngaDelCheck === cb) row.__ngaDelCheck = null; } catch (e) { /* ignore */ }
+        try { if (cb.parentNode) cb.parentNode.removeChild(cb); } catch (e2) { /* ignore */ }
+      }
+    }
+    for (let i = 0; i < rows.length; i++) ensureRowCheckbox(win, doc, rows[i]);
+    updateSelectionUI(win, doc, rows);
+  }
+
+  function updateSelectionUI(win, doc, rowsArg) {
+    let rows = rowsArg;
+    if (!rows) {
+      try { rows = getDeletableRows(doc); } catch (e) { rows = []; }
+    }
+    const running = !!win.__ngaBatchDeleteRunning;
+    let total = 0;
+    let selected = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const cb = row.__ngaDelCheck;
+      if (!cb) continue;
+      const pending = row.getAttribute('data-nga-deleting') === '1';
+      const disabled = running || pending;
+      if (cb.disabled !== disabled) cb.disabled = disabled;
+      if (pending) continue;
+      total++;
+      if (cb.checked) selected++;
+    }
+    const wrap = doc.getElementById(SELECT_ALL_WRAP_ID);
+    const box = doc.getElementById(SELECT_ALL_BOX_ID);
+    const txt = doc.getElementById(SELECT_ALL_TEXT_ID);
+    const delBtn = doc.getElementById(DEL_BTN_ID);
+    if (wrap) {
+      const disp = total > 0 ? '' : 'none';
+      if (wrap.style.display !== disp) wrap.style.display = disp;
+    }
+    if (box) {
+      const disabled = running || total === 0;
+      if (box.disabled !== disabled) box.disabled = disabled;
+      const all = total > 0 && selected === total;
+      const some = selected > 0 && selected < total;
+      if (box.checked !== all) box.checked = all;
+      if (box.indeterminate !== some) box.indeterminate = some;
+    }
+    if (txt) {
+      const t = total > 0 ? ('全选附件 已选 ' + selected + '/' + total) : '全选附件';
+      if (txt.textContent !== t) txt.textContent = t;
+    }
+    if (delBtn && !running) {
+      const t = selected > 0 ? ('批量删除所选（' + selected + '）') : DEFAULT_DEL_BTN_TEXT;
+      if (delBtn.textContent !== t) delBtn.textContent = t;
+      if (delBtn.title !== DEFAULT_DEL_BTN_TITLE) delBtn.title = DEFAULT_DEL_BTN_TITLE;
+    }
+  }
+
+  function toggleSelectAll(win, checked) {
+    const doc = win.document;
+    if (win.__ngaBatchDeleteRunning) {
+      updateSelectionUI(win, doc);
+      return;
+    }
+    const rows = getDeletableRows(doc);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.getAttribute('data-nga-deleting') === '1') continue;
+      const cb = row.__ngaDelCheck;
+      if (!cb) continue;
+      if (cb.checked !== !!checked) cb.checked = !!checked;
+      if (checked) clearRowFailure(row);
+    }
+    updateSelectionUI(win, doc, rows);
   }
 
   // 批量删除已上传附件：拦截站点的删除请求改为并行 fetch(keepalive)，不再走站点串行队列
   function batchDeleteAttach(win) {
     const doc = win.document;
-    let btns = [];
-    try {
-      btns = [].slice.call(doc.querySelectorAll('#uploadedattach button.deleteAttach'));
-    } catch (e) { btns = []; }
-    if (!btns.length) {
-      log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
-      showToast(win, '没有可批量删除的附件（只有已发布主题的附件支持删除）', 'warn');
-      return;
-    }
     if (win.__ngaBatchDeleteRunning) {
       log('附件正在删除中，请稍候');
       showToast(win, '附件正在删除中，请稍候', 'info');
       return;
     }
+
+    // 先同步勾选框，保证新出现的附件行也有可勾选状态
+    syncAttachmentSelection(win, doc);
+    let rows = [];
+    try { rows = getDeletableRows(doc); } catch (e) { rows = []; }
+    if (!rows.length) {
+      log('没有可批量删除的附件（只有已发布主题的附件支持删除）');
+      showToast(win, '没有可批量删除的附件（只有已发布主题的附件支持删除）', 'warn');
+      return;
+    }
+
+    const items = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || row.getAttribute('data-nga-deleting') === '1') continue;
+      const cb = row.__ngaDelCheck;
+      if (!cb || !cb.checked) continue;
+      const btn = row.querySelector('button.deleteAttach');
+      if (!btn || btn.disabled) continue;
+      items.push({ btn: btn, row: row, parent: row.parentNode, next: row.nextSibling, checkbox: cb });
+    }
+    if (!items.length) {
+      log('未勾选任何附件，取消批量删除');
+      showToast(win, '请先勾选要删除的附件（可点「全选附件」）', 'warn');
+      return;
+    }
+
     const nuke = win.__NUKE;
     if (!nuke || typeof nuke.doPost !== 'function') {
       log('未找到站点删除接口，无法批量删除');
@@ -792,25 +996,10 @@
       return;
     }
 
-    const items = [];
-    for (let i = 0; i < btns.length; i++) {
-      const b = btns[i];
-      if (!b || b.disabled) continue;
-      const row = findAttachRow(b);
-      if (!row || !row.parentNode) continue;
-      if (row.getAttribute('data-nga-deleting') === '1') continue;
-      items.push({ btn: b, row: row, parent: row.parentNode, next: row.nextSibling });
-    }
-    if (!items.length) {
-      log('没有可删除的附件');
-      showToast(win, '没有可删除的附件', 'warn');
-      return;
-    }
-
     // 删除前二次确认：可取消，未确认不发送任何删除请求
     let confirmed = false;
     try {
-      confirmed = win.confirm('确定要删除当前已上传的 ' + items.length + ' 个附件吗？\n删除后无法恢复。');
+      confirmed = win.confirm('确定要删除已勾选的 ' + items.length + ' 个附件吗？\n未勾选的附件会保留，删除后无法恢复。');
     } catch (e) { confirmed = false; }
     if (!confirmed) {
       log('已取消批量删除');
@@ -818,6 +1007,7 @@
       return;
     }
 
+    win.__ngaBatchDeleteRunning = true;
     installDialogBypass(win);
     const root = doc.documentElement;
     const origDoPost = nuke.doPost;
@@ -864,6 +1054,8 @@
       try { root.removeAttribute(CONFIRM_BYPASS_ATTR); } catch (e) { /* ignore */ }
     }
     if (!tasks.length) {
+      win.__ngaBatchDeleteRunning = false;
+      syncAttachmentSelection(win, doc);
       log('未能获取删除请求参数，批量删除已取消');
       showToast(win, '删除失败：未能获取删除请求参数', 'error');
       return;
@@ -883,21 +1075,25 @@
     for (let i = 0; i < tasks.length; i++) {
       markRowPending(tasks[i].rowInfo && tasks[i].rowInfo.row);
     }
+    // 删除期间锁定所有勾选框/全选，并同步已选数量显示
+    syncAttachmentSelection(win, doc);
 
     // 先落盘再发请求：页面关闭后下次打开 NGA 会自动续传剩余任务
     enqueueDeleteTasks(win, tasks);
 
-    win.__ngaBatchDeleteRunning = true;
     const delBtn = doc.getElementById(DEL_BTN_ID);
     let remaining = tasks.length;
     let okCount = 0;
     let failCount = 0;
     let lastErr = '';
     const refresh = function () {
-      if (delBtn) delBtn.textContent = '删除中 ' + (tasks.length - remaining) + '/' + tasks.length;
+      if (delBtn) {
+        const t = '删除所选中 ' + (tasks.length - remaining) + '/' + tasks.length;
+        if (delBtn.textContent !== t) delBtn.textContent = t;
+      }
     };
     refresh();
-    log('开始并行删除 ' + tasks.length + ' 个附件（keepalive，关闭页面不阻塞）');
+    log('开始并行删除已勾选的 ' + tasks.length + ' 个附件（keepalive，关闭页面不阻塞）');
 
     Promise.all(tasks.map(function (task) {
       return runDeleteTask(win, task, { trackStorage: true }).then(function (res) {
@@ -917,7 +1113,10 @@
             try {
               info.row.style.outline = '1px solid #e74c3c';
               const b = info.row.querySelector('button.deleteAttach');
-              if (b) b.title = '删除失败：' + (res.message || '未知错误') + '（可再次点击重试）';
+              if (b) {
+                b.title = '删除失败：' + (res.message || '未知错误') + '（可再次点击重试）';
+                b.disabled = false;
+              }
             } catch (e) { /* ignore */ }
           }
         }
@@ -925,20 +1124,18 @@
       });
     })).then(function () {
       win.__ngaBatchDeleteRunning = false;
-      if (delBtn) {
-        delBtn.textContent = '批量删除附件';
-        delBtn.title = '一键静默删除当前已上传的全部附件';
-      }
+      // 同步勾选状态：成功的行已移除，失败的行保留并保持勾选以便重试，未勾选行保持原状
+      syncAttachmentSelection(win, doc);
       let summary;
       let toastType;
       if (failCount === 0) {
-        summary = '已成功删除 ' + okCount + ' 个附件';
+        summary = '已成功删除所选的 ' + okCount + ' 个附件';
         toastType = 'success';
       } else if (okCount === 0) {
-        summary = '删除失败：' + failCount + ' 个附件未删除' + (lastErr ? '（' + lastErr + '）' : '');
+        summary = '删除失败：所选的 ' + failCount + ' 个附件未删除' + (lastErr ? '（' + lastErr + '）' : '');
         toastType = 'error';
       } else {
-        summary = '删除完成：成功 ' + okCount + ' 个，失败 ' + failCount + ' 个' + (lastErr ? '（' + lastErr + '）' : '');
+        summary = '删除完成：成功 ' + okCount + ' 个，失败 ' + failCount + ' 个' + (lastErr ? '（' + lastErr + '）' : '') + '；未勾选的附件已保留';
         toastType = 'error';
       }
       showToast(win, summary, toastType);
@@ -969,9 +1166,14 @@
       });
     })).then(function () {
       win.__ngaResumeDeleting = false;
-      const summary = failCount === 0
+      let summary = failCount === 0
         ? ('已续传删除 ' + okCount + ' 个附件')
         : ('续传删除完成：成功 ' + okCount + ' 个，失败 ' + failCount + ' 个' + (lastErr ? '（' + lastErr + '）' : ''));
+      try {
+        if (okCount > 0 && getDeletableRows(win.document).length > 0) {
+          summary += '（当前页面附件列表刷新后更新）';
+        }
+      } catch (e) { /* ignore */ }
       showToast(win, summary, failCount ? 'error' : 'success');
       log('上次未完成的附件删除任务已处理完毕');
     });
@@ -1089,6 +1291,7 @@
   function hasUploader(doc) {
     try {
       return !!doc.getElementById('waituploadattach') ||
+        !!doc.getElementById('uploadedattach') ||
         !!doc.querySelector('input[type="file"][name^="attachment_file"]') ||
         !!doc.querySelector('input[type="file"]');
     } catch (e) {
@@ -1183,6 +1386,35 @@
       toggleFold(win);
     }, true);
 
+    // 全选/取消全选：仅控制勾选，不会在未确认时触发删除
+    const selWrap = doc.createElement('label');
+    selWrap.id = SELECT_ALL_WRAP_ID;
+    selWrap.style.cssText = [
+      'padding:5px 10px', 'border-radius:6px', 'cursor:pointer',
+      'font:12px/1.6 "Microsoft YaHei",sans-serif',
+      'background:rgba(0,0,0,.72)', 'color:#fff', 'user-select:none',
+      'box-shadow:0 2px 8px rgba(0,0,0,.3)', 'opacity:.85',
+      'border-left:3px solid #f39c12', 'white-space:nowrap', 'display:none'
+    ].join(';');
+    selWrap.title = '全选/取消全选可删除的附件（只切换勾选，不会直接删除）';
+    const selBox = doc.createElement('input');
+    selBox.type = 'checkbox';
+    selBox.id = SELECT_ALL_BOX_ID;
+    selBox.setAttribute('aria-label', '全选可删除的附件');
+    selBox.style.cssText = 'margin:0 4px 0 0;vertical-align:middle;cursor:pointer;accent-color:#3a8ee6;';
+    const selText = doc.createElement('span');
+    selText.id = SELECT_ALL_TEXT_ID;
+    selText.textContent = '全选附件';
+    selWrap.appendChild(selBox);
+    selWrap.appendChild(selText);
+    selBox.addEventListener('change', function (e) {
+      try { e.stopPropagation(); } catch (err) { /* ignore */ }
+      try { toggleSelectAll(win, selBox.checked); } catch (err) { /* ignore */ }
+    });
+    selWrap.addEventListener('click', function (e) {
+      try { e.stopPropagation(); } catch (err) { /* ignore */ }
+    });
+
     const delBtn = doc.createElement('div');
     delBtn.id = DEL_BTN_ID;
     delBtn.style.cssText = [
@@ -1190,10 +1422,10 @@
       'font:12px/1.6 "Microsoft YaHei",sans-serif',
       'background:rgba(0,0,0,.72)', 'color:#fff', 'user-select:none',
       'box-shadow:0 2px 8px rgba(0,0,0,.3)', 'opacity:.85',
-      'border-left:3px solid #e74c3c'
+      'border-left:3px solid #e74c3c', 'white-space:nowrap'
     ].join(';');
-    delBtn.textContent = '批量删除附件';
-    delBtn.title = '一键静默删除当前已上传的全部附件';
+    delBtn.textContent = DEFAULT_DEL_BTN_TEXT;
+    delBtn.title = DEFAULT_DEL_BTN_TITLE;
     delBtn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
@@ -1202,6 +1434,7 @@
 
     panel.appendChild(badge);
     panel.appendChild(foldBtn);
+    panel.appendChild(selWrap);
     panel.appendChild(delBtn);
     doc.body.appendChild(panel);
     updateBadge(win);
@@ -1213,14 +1446,18 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.11.1';
-        el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
+        const text = '上传图片：' + MODE_LABEL[mode] + ' v' + SCRIPT_VERSION;
+        if (el.textContent !== text) el.textContent = text;
+        const border = '3px solid ' + MODE_COLOR[mode];
+        if (el.style.borderLeft !== border) el.style.borderLeft = border;
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
       if (fb) {
         const on = readFold();
-        fb.textContent = '图片折叠：' + (on ? '开' : '关');
-        fb.style.borderLeft = on ? '3px solid #f39c12' : '3px solid #7f8c8d';
+        const foldText = '图片折叠：' + (on ? '开' : '关');
+        if (fb.textContent !== foldText) fb.textContent = foldText;
+        const border = on ? '3px solid #f39c12' : '3px solid #7f8c8d';
+        if (fb.style.borderLeft !== border) fb.style.borderLeft = border;
       }
     } catch (e) { /* ignore */ }
   }
@@ -1248,12 +1485,13 @@
     if (!doc || !doc.body) return;
     hookPostfunc(win);
     hookWysiwygToggle(win);
-    installEditorHeightFallback(win);
-    installDialogBypass(win);
+    if (!win.__ngaEditorHeightHooked) installEditorHeightFallback(win);
+    if (!win.__ngaDialogBypassInstalled) installDialogBypass(win);
 
     if (!hasUploader(doc)) return;
 
     ensureBadge(win, doc);
+    syncAttachmentSelection(win, doc);
     ensureGearOption(doc, readMode());
     enforceRows(doc, readMode());
   }
