@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.12.0
+// @version      2.12.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.12.0';
+  const SCRIPT_VERSION = '2.12.1';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -267,6 +267,49 @@
     try { return !!(pf && pf.o_wysiwyg_editor_sw && pf.o_wysiwyg_editor_sw._open); } catch (e) { return false; }
   }
 
+  // 按「内联 !important」写入 iframe 高度：
+  // 站点回调只写普通内联样式，一旦页面/其它扩展存在 iframe { height: ... !important }，
+  // 普通内联样式会被样式表覆盖，iframe 视觉高度不变；内部 SCEditor 读到的仍是旧高度，
+  // 于是每次都算出 500，表现为「切换编辑区域大小」点了没反应。
+  // 内联 !important 在层叠里高于样式表 !important，可以稳定压过页面样式。
+  function applyEditorFrameHeight(f, h) {
+    if (!f) return;
+    const px = h + 'px';
+    let token = 0;
+    try {
+      token = (f.__ngaHeightToken || 0) + 1;
+      f.__ngaHeightToken = token;
+    } catch (e) { token = 0; }
+    try {
+      if (f.style && typeof f.style.setProperty === 'function') {
+        f.style.setProperty('height', px, 'important');
+      } else {
+        f.style.height = px;
+      }
+    } catch (e) {
+      try { f.style.height = px; } catch (e2) { /* ignore */ }
+    }
+    // 站点回调可能在本监听之后用 style.height = ... 覆盖（会清掉 important 标记）；
+    // 延后一拍再写一次，确保最终生效；若页面用 max-height 夹住高度，一并解除。
+    try {
+      win.setTimeout(function () {
+        try {
+          if (!f.style) return;
+          if (token && f.__ngaHeightToken !== token) return;
+          if (f.style.getPropertyValue('height') !== px || f.style.getPropertyPriority('height') !== 'important') {
+            f.style.setProperty('height', px, 'important');
+          }
+          const rect = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+          const rendered = rect ? rect.height : 0;
+          if (rendered > 0 && Math.abs(rendered - h) > 2) {
+            f.style.setProperty('max-height', 'none', 'important');
+            f.style.setProperty('min-height', '0px', 'important');
+          }
+        } catch (err) { /* ignore */ }
+      }, 0);
+    } catch (e) { /* ignore */ }
+  }
+
   // 兜底处理可视化编辑器的「切换编辑区域大小」(setheight)：
   // 站点父页面在 wysiwygEditorReciveHeight 回调里会校验 iframe origin 是否等于 __IMG_BASE，
   // 两者不一致（如编辑器 iframe 换了域名/协议）时高度消息会被直接丢弃，按钮看起来就失效了。
@@ -277,16 +320,29 @@
       win.addEventListener('message', function (e) {
         try {
           const data = typeof e.data === 'string' ? e.data : '';
-          if (data.indexOf('wysiwygEditorReciveHeight') !== 0) return;
+          // 兼容站点拼写 Recive 以及未来可能的 Receive 变体
+          if (!/^wysiwygEditor(?:Recive|Receive)Height\b/.test(data.trim())) return;
           let pf;
           try { pf = win.postfunc; } catch (err) { return; }
           const f = getEditorFrame(pf);
           if (!f) return;
-          try { if (e.source && f.contentWindow && e.source !== f.contentWindow) return; } catch (err) { /* ignore */ }
+          let sameSource = true;
+          try {
+            if (e.source && f.contentWindow && e.source !== f.contentWindow) sameSource = false;
+          } catch (err) { sameSource = true; }
+          if (!sameSource) {
+            // 某些脚本管理器沙箱里 WindowProxy 包装后引用可能不相等；
+            // 此时退回校验消息来源 origin 是否与编辑器 iframe 的 src 同源
+            try {
+              const src = f.src || '';
+              const srcOrigin = src ? new win.URL(src, win.location.href).origin : '';
+              if (!srcOrigin || e.origin !== srcOrigin) return;
+            } catch (err) { return; }
+          }
           const parts = data.trim().split(/\s+/);
           const h = parseInt(parts[parts.length - 1], 10) || 0;
           if (h <= 0 || h > 5000) return;
-          f.style.height = h + 'px';
+          applyEditorFrameHeight(f, h);
         } catch (err) { /* ignore */ }
       });
     } catch (e) { /* ignore */ }
@@ -1483,10 +1539,10 @@
 
   function scan(doc, win) {
     if (!doc || !doc.body) return;
-    hookPostfunc(win);
-    hookWysiwygToggle(win);
-    if (!win.__ngaEditorHeightHooked) installEditorHeightFallback(win);
-    if (!win.__ngaDialogBypassInstalled) installDialogBypass(win);
+    try { hookPostfunc(win); } catch (e) { /* ignore */ }
+    try { hookWysiwygToggle(win); } catch (e) { /* ignore */ }
+    try { if (!win.__ngaEditorHeightHooked) installEditorHeightFallback(win); } catch (e) { /* ignore */ }
+    try { if (!win.__ngaDialogBypassInstalled) installDialogBypass(win); } catch (e) { /* ignore */ }
 
     if (!hasUploader(doc)) return;
 
