@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.11.0
+// @version      2.11.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化编辑器加载看门狗，支持并行批量删除附件（二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -508,7 +508,7 @@
   const DEL_TIMEOUT_MS = 10000;
   const DEL_MAX_TRIES = 3;
   const DEL_MAX_TOTAL_ATTEMPTS = 8;
-  const DEL_GONE_RE = /不存在|已删除|已被删除|已删除过|找不到|无效的附件|没有找到/;
+  const DEL_GONE_RE = /附件[^，。；]*不存在|不存在[^，。；]*附件|附件[^，。；]*(?:已删|已被删)|已被删除|已删除过|无效的附件|没有找到[^，。；]*附件/;
 
   function deleteTaskKey(task) {
     const d = (task && task.data) || {};
@@ -595,30 +595,67 @@
     return text;
   }
 
+  function nukeValueText(v) {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    if (Array.isArray(v)) {
+      const arr = [];
+      for (let i = 0; i < v.length; i++) {
+        const t = nukeValueText(v[i]);
+        if (t) arr.push(t);
+      }
+      return arr.join('；');
+    }
+    if (typeof v === 'object') {
+      const arr = [];
+      for (const k in v) {
+        if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+        const t = nukeValueText(v[k]);
+        if (t) arr.push(t);
+      }
+      return arr.join('；');
+    }
+    return '';
+  }
+
   function parseDeleteResult(status, text) {
     if (status < 200 || status >= 300) {
       return { ok: false, retryable: status === 408 || status === 429 || status >= 500, message: 'HTTP ' + status };
     }
-    let s = String(text || '').trim();
-    if (!s) return { ok: false, retryable: true, message: '空响应' };
-    s = s.replace(/^[\s\S]*?script_muti_get_var_store\s*=\s*/, '').replace(/;\s*$/, '').trim();
+    let raw = String(text || '').trim();
+    if (!raw) return { ok: false, retryable: true, message: '空响应' };
+    // 站点返回的是 HTML 包裹的 JS 赋值：
+    // <html>...<script>window.script_muti_get_var_store={"data":...} 然后以 script 结束标签收尾
+    // 先取赋值右侧、script 结束标签之前的部分，再解析；也兼容纯 JSON / 纯 JS 对象响应
+    let s = raw;
+    const marker = 'script_muti_get_var_store';
+    const mi = s.indexOf(marker);
+    if (mi !== -1) {
+      s = s.slice(mi + marker.length);
+      const eq = s.indexOf('=');
+      if (eq !== -1) s = s.slice(eq + 1);
+      const end = s.indexOf('<' + '/script>');
+      if (end !== -1) s = s.slice(0, end);
+    }
+    s = s.trim().replace(/;\s*$/, '').trim();
     let obj = null;
     try { obj = JSON.parse(s); } catch (e) { obj = null; }
     if (!obj) {
       try { obj = (new Function('return (' + s + ')'))(); } catch (e2) { obj = null; }
     }
     if (!obj || typeof obj !== 'object') {
-      return { ok: false, retryable: /<html|<!doctype|请稍候|加载中/i.test(s), message: '响应无法解析' };
+      return { ok: false, retryable: false, message: '响应格式异常（可能登录已失效）' };
     }
     if (obj.error) {
-      const msg = typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error);
+      const msg = nukeValueText(obj.error);
       if (DEL_GONE_RE.test(msg)) return { ok: true, gone: true, message: msg };
       return { ok: false, retryable: false, message: msg || '服务器拒绝删除' };
     }
-    if (obj.data !== undefined) {
-      return { ok: true, message: typeof obj.data === 'string' ? obj.data : '' };
+    if (obj.data !== undefined && obj.data !== null) {
+      return { ok: true, message: nukeValueText(obj.data) };
     }
-    return { ok: false, retryable: true, message: '响应缺少结果字段' };
+    return { ok: false, retryable: false, message: '响应缺少结果字段' };
   }
 
   function sendDeleteTask(win, task) {
@@ -1176,7 +1213,7 @@
       const el = win.document.getElementById(BADGE_ID);
       if (el) {
         const mode = readMode();
-        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.11.0';
+        el.textContent = '上传图片：' + MODE_LABEL[mode] + ' v2.11.1';
         el.style.borderLeft = '3px solid ' + MODE_COLOR[mode];
       }
       const fb = win.document.getElementById(FOLD_BTN_ID);
