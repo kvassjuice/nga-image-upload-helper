@@ -40,7 +40,9 @@
 
 ## 更新
 
-脚本 `@downloadURL` / `@updateURL` 指向本仓库，Tampermonkey 会自动检查更新；各分发站点也会同步发布新版本。
+脚本 `@downloadURL` / `@updateURL` 指向本仓库，Tampermonkey 会自动检查更新；各分发站点也会通过 GitHub push webhook 自动同步。
+
+发版流程：修改脚本并提升 `@version` → 推送到 `main` → GreasyFork / OpenUserJS 自动同步新版本 → 油猴按 `@updateURL` 自动更新。
 
 ## 许可证
 

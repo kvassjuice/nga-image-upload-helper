@@ -19,6 +19,8 @@
 // @license      MIT
 // ==/UserScript==
 
+// 分发页（GreasyFork / OpenUserJS）通过本仓库 main 分支的 push webhook 自动同步，更新时请同步修改 @version
+
 (function () {
   'use strict';
 
