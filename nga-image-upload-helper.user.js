@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.3
-// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
+// @version      2.14.4
+// @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
 // @match        *://*.nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.3';
+  const SCRIPT_VERSION = '2.14.4';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -1824,6 +1824,32 @@
     applyDefaultScale(win);
   }
 
+  // 只有发帖/回复/编辑页（post.php）才显示右下角控制面板；
+  // 读帖页、列表页以及前进/后退到非编辑页时必须隐藏，避免其它页面上的 file 控件误触发。
+  function isPostEditPage(win, doc) {
+    try {
+      if (!win || !doc) return false;
+      let path = '';
+      try { path = String((win.location && win.location.pathname) || ''); } catch (e) { path = ''; }
+      if (!/\/post\.php(?:\/|$)/i.test(path)) return false;
+      return !!doc.querySelector('textarea[name="post_content"]') ||
+        !!doc.getElementById('waituploadattach') ||
+        !!doc.getElementById('uploadedattach') ||
+        !!doc.querySelector('input[type="file"][name^="attachment_file"]');
+    } catch (e) { return false; }
+  }
+
+  function setPanelVisible(win, doc, visible) {
+    try {
+      if (!doc || (win && win.top !== win)) return false;
+      const panel = doc.getElementById(PANEL_ID);
+      if (!panel) return false;
+      const disp = visible ? 'flex' : 'none';
+      if (panel.style.display !== disp) panel.style.display = disp;
+      return true;
+    } catch (e) { return false; }
+  }
+
   function hasUploader(doc) {
     try {
       return !!doc.getElementById('waituploadattach') ||
@@ -1880,7 +1906,9 @@
 
   function ensureBadge(win, doc) {
     try { if (win.top !== win) return; } catch (e) { return; }
-    if (doc.getElementById(PANEL_ID)) {
+    const existingPanel = doc.getElementById(PANEL_ID);
+    if (existingPanel) {
+      if (existingPanel.style.display !== 'flex') existingPanel.style.display = 'flex';
       updateBadge(win);
       return;
     }
@@ -2026,9 +2054,13 @@
     try { installAttachImageFallback(doc, win); } catch (e) { /* ignore */ }
     try { scanAttachImages(doc, win); } catch (e) { /* ignore */ }
 
-    if (!hasUploader(doc)) return;
+    if (!isPostEditPage(win, doc) || !hasUploader(doc)) {
+      setPanelVisible(win, doc, false);
+      return;
+    }
 
     ensureBadge(win, doc);
+    setPanelVisible(win, doc, true);
     syncAttachmentSelection(win, doc);
     ensureGearOption(doc, readMode());
     enforceRows(doc, readMode());
@@ -2087,6 +2119,30 @@
     } catch (e) {
       try { win.addEventListener('scroll', schedule, false); } catch (e2) { /* ignore */ }
     }
+    // 前进/后退、站内历史记录切换或 bfcache 恢复时重新判断是否为编辑页，及时显示/隐藏面板
+    try { win.addEventListener('popstate', schedule); } catch (e) { /* ignore */ }
+    try { win.addEventListener('hashchange', schedule); } catch (e) { /* ignore */ }
+    try {
+      win.addEventListener('pageshow', function () {
+        try { safeScan(doc, win); } catch (e) { /* ignore */ }
+        schedule();
+      });
+    } catch (e) { /* ignore */ }
+    try {
+      const hist = win.history;
+      if (hist && typeof hist.pushState === 'function' && !hist.__ngaAutoHistHooked) {
+        hist.__ngaAutoHistHooked = true;
+        ['pushState', 'replaceState'].forEach(function (fnName) {
+          const orig = hist[fnName];
+          if (typeof orig !== 'function') return;
+          hist[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            try { schedule(); } catch (e) { /* ignore */ }
+            return ret;
+          };
+        });
+      }
+    } catch (e) { /* ignore */ }
 
     // 兜底轮询：站点上传控件较晚初始化
     let ticks = 0;
