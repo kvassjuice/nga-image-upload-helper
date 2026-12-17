@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.4
+// @version      2.14.5
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.4';
+  const SCRIPT_VERSION = '2.14.5';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -788,9 +788,20 @@
   // 兜底处理可视化编辑器的「切换编辑区域大小」(setheight)：
   // 站点父页面在 wysiwygEditorReciveHeight 回调里会校验 iframe origin 是否等于 __IMG_BASE，
   // 两者不一致（如编辑器 iframe 换了域名/协议）时高度消息会被直接丢弃，按钮看起来就失效了。
+  function markEditorOpened(win) {
+    try {
+      win.__ngaWysiwygOpenedAt = Date.now();
+      if (win.__ngaHeightState) {
+        win.__ngaHeightState.base = 0;
+        win.__ngaHeightState.inited = false;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   function installEditorHeightFallback(win) {
     if (win.__ngaEditorHeightHooked) return;
     win.__ngaEditorHeightHooked = true;
+    if (!win.__ngaHeightState) win.__ngaHeightState = { base: 0, inited: false, lastMsgAt: 0 };
     try {
       win.addEventListener('message', function (e) {
         try {
@@ -807,7 +818,40 @@
           const parts = data.trim().split(/\s+/);
           const h = parseInt(parts[parts.length - 1], 10) || 0;
           if (h <= 0 || h > 5000) return;
-          applyEditorFrameHeight(f, h);
+
+          const st = win.__ngaHeightState || (win.__ngaHeightState = { base: 0, inited: false, lastMsgAt: 0 });
+          const now = Date.now();
+          const justOpened = now - (win.__ngaWysiwygOpenedAt || 0) < 2500;
+          // 打开/重新打开编辑器时，编辑器会先发一次默认 500 的初始化高度；
+          // 把这个消息当作初始值记录，不要误判成“点击后高度没变”。
+          // 连续极短时间内重复的初始化 500/800 也不触发翻转。
+          const duplicateInit = justOpened && h === 500 && st.inited && st.base === 500 && st.lastMsgAt && now - st.lastMsgAt < 600;
+          if ((justOpened && h === 500 && !st.inited) || duplicateInit) {
+            applyEditorFrameHeight(f, 500);
+            st.base = 500;
+            st.inited = true;
+            st.lastMsgAt = now;
+            return;
+          }
+          // 首次监听时未捕获到初始化消息，按当前 iframe 实际渲染高度初始化基准
+          if (!st.base) {
+            try {
+              const r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+              if (r && r.height > 0) st.base = Math.round(r.height);
+            } catch (err) { /* ignore */ }
+          }
+          let target = h;
+          // 站点原命令按容器高度判断目标；当容器高度与 iframe 视口不一致时，
+          // 首次点击可能发出与当前高度相同的目标（视觉无变化）。
+          // 这里若发现目标与上一次实际高度相同，直接切到相反的档位，保证第一次点击也生效。
+          if (st.base && Math.abs(st.base - h) <= 8) {
+            target = h > 600 ? 500 : 800;
+            log('编辑区域高度未变化，已自动切换为 ' + target + 'px');
+          }
+          applyEditorFrameHeight(f, target);
+          st.base = target;
+          st.inited = true;
+          st.lastMsgAt = now;
         } catch (err) { /* ignore */ }
       });
     } catch (e) { /* ignore */ }
@@ -944,7 +988,10 @@
       ed.__ngaWysiwygLoadHooked = true;
       ed.addEventListener('load', function () {
         try {
-          if (isEditorOpen(pf)) startCheck(350);
+          if (isEditorOpen(pf)) {
+            markEditorOpened(win);
+            startCheck(350);
+          }
         } catch (e) { /* ignore */ }
       });
     }
@@ -954,6 +1001,7 @@
     sw.addEventListener('click', function () {
       try {
         if (!sw._open) {
+          markEditorOpened(win);
           // 即将打开：等站点处理器把 _open 置 1、src 设好后开始检查
           setTimeout(function () {
             try {
@@ -969,7 +1017,10 @@
 
     // 页面可能已经自动切到可视化编辑器（脚本挂载前就触发了点击），补一次检查
     try {
-      if (isEditorOpen(pf)) startCheck(350);
+      if (isEditorOpen(pf)) {
+        markEditorOpened(win);
+        startCheck(350);
+      }
     } catch (e) { /* ignore */ }
   }
 
