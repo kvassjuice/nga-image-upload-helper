@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.2
+// @version      2.14.3
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.2';
+  const SCRIPT_VERSION = '2.14.3';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -591,8 +591,6 @@
     try {
       const sc = win.sceditor;
       if (!sc || !sc.command || typeof sc.command.set !== 'function') return false;
-      if (sc.__ngaSetHeightPatched) return true;
-      sc.__ngaSetHeightPatched = true;
 
       function currentViewportHeight(inst) {
         let h = 0;
@@ -619,10 +617,44 @@
         } catch (e) { /* ignore */ }
       }
 
-      sc.command.set('setheight', {
-        exec: function () { toggleHeight(this); },
-        txtExec: function () { toggleHeight(this); }
-      });
+      // 已创建的编辑器实例会把 defaultCmds 深拷贝到 inst.commands，
+      // 只改全局 command.set 不会影响已建成工具栏；必须同时原位改实例的 commands.setheight。
+      function patchInstance(inst) {
+        try {
+          if (!inst) return false;
+          let cmds = inst.commands;
+          if (!cmds) return false;
+          let cmd = cmds.setheight;
+          if (!cmd) {
+            cmd = cmds.setheight = {};
+          }
+          if (cmd.__ngaSetHeightPatched) return true;
+          cmd.exec = function () { toggleHeight(inst); };
+          cmd.txtExec = function () { toggleHeight(inst); };
+          cmd.__ngaSetHeightPatched = true;
+          try { inst.__ngaSetHeightPatched = true; } catch (e) { /* ignore */ }
+          return true;
+        } catch (e) { return false; }
+      }
+
+      if (!sc.__ngaSetHeightPatched) {
+        sc.__ngaSetHeightPatched = true;
+        // 兼容之后新建的实例（构造时会拷贝 defaultCmds）
+        sc.command.set('setheight', {
+          exec: function () { toggleHeight(this); },
+          txtExec: function () { toggleHeight(this); }
+        });
+      }
+
+      // 兼容 patch 应用前已经创建好的实例（真实页面 document-idle 注入时通常如此）
+      try {
+        const ta = win.document && win.document.getElementById('nbWysiwyg');
+        let inst = ta && ta._sceditor;
+        if (!inst && ta && typeof sc.instance === 'function') {
+          try { inst = sc.instance(ta); } catch (e) { inst = null; }
+        }
+        if (inst) patchInstance(inst);
+      } catch (e) { /* ignore */ }
       return true;
     } catch (e) { return false; }
   }
@@ -632,16 +664,18 @@
       const doc = win.document;
       if (!doc) return;
       if (win.__ngaEditorShellPingHooked) {
-        if (!win.__ngaEditorShellPatched) {
-          try {
-            const sc = win.sceditor;
-            if (sc && typeof sc.create === 'function' && patchEditorSizeFormat(win)) {
-              // 如果编辑器已由站点先创建好，也通知父页面“已就绪”
-              const ta = doc.getElementById('nbWysiwyg');
-              if (ta && ta._sceditor) notifyParentEditorReady(win);
+        try {
+          const sc = win.sceditor;
+          if (sc && typeof sc.create === 'function') {
+            if (!win.__ngaEditorShellPatched) {
+              patchEditorSizeFormat(win);
+              patchEditorSetHeight(win);
+              win.__ngaEditorShellPatched = true;
             }
-          } catch (e) { /* ignore */ }
-        }
+            const ta = doc.getElementById('nbWysiwyg');
+            if (ta && ta._sceditor) notifyParentEditorReady(win);
+          }
+        } catch (e) { /* ignore */ }
         return;
       }
       win.__ngaEditorShellPingHooked = true;
@@ -681,7 +715,10 @@
               }
               // 无论新建还是复用已有实例，都通知父页面编辑器可用；
               // 重复的 loadContentFromParentFrame 只复用实例，不再生成第二个工具栏/编辑区。
-              if (existing) notifyParentEditorReady(win);
+              if (existing) {
+                try { patchEditorSetHeight(win); } catch (e) { /* ignore */ }
+                notifyParentEditorReady(win);
+              }
               return undefined;
             };
           }
