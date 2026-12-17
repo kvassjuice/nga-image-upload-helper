@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.5
+// @version      2.14.6
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.5';
+  const SCRIPT_VERSION = '2.14.6';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -317,8 +317,46 @@
 
   // 插入附件时：如果站点插入的是带缩略图后缀的链接，强制改成「完整大小」原图链接
   // 避免 NGA 缩略图生成失败 / 透明图黑底 / 已发布后图片加载不出来
+  // 用户在附件弹窗手动点「640x? / 320x240 / 130x97 / 60x45」尺寸按钮时尊重其选择，不改链接也不提示
+  const ATTACH_SIZE_BTN_RE = /^\d+\s*[x×]\s*(?:\?|\d+)$/;
+  const ATTACH_SIZE_CHOICE_TTL = 2000;
+
+  function installAttachSizeChoiceTracker(doc, win) {
+    if (!doc || !win || doc.__ngaAttachSizeChoiceHooked) return;
+    doc.__ngaAttachSizeChoiceHooked = true;
+    try {
+      doc.addEventListener('click', function (e) {
+        try {
+          let el = e && e.target;
+          while (el && el !== doc && el.nodeType === 1 && el.tagName !== 'BUTTON' && el.tagName !== 'A') {
+            el = el.parentNode;
+          }
+          if (!el || el.nodeType !== 1 || (el.tagName !== 'BUTTON' && el.tagName !== 'A')) return;
+          const label = String(el.textContent || '').trim();
+          if (ATTACH_SIZE_BTN_RE.test(label)) win.__ngaManualAttachSizeAt = Date.now();
+        } catch (err) { /* ignore */ }
+      }, true);
+    } catch (e) { /* ignore */ }
+  }
+
+  function takeManualAttachSizeChoice(win) {
+    try {
+      const at = win.__ngaManualAttachSizeAt;
+      if (!at) return false;
+      win.__ngaManualAttachSizeAt = 0;
+      return Date.now() - at <= ATTACH_SIZE_CHOICE_TTL;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function normalizeAttachInsertText(win, txt) {
     if (typeof txt !== 'string' || !txt || txt.indexOf('mon_') === -1) return txt;
+    // 用户刚手动点了缩略图尺寸按钮：保留所选小尺寸，不擅自改成完整大小、不弹提示
+    if (takeManualAttachSizeChoice(win)) {
+      log('用户手动选择了缩略图尺寸，保留所选链接');
+      return txt;
+    }
     let changed = false;
     const out = txt.replace(ATTACH_IMG_TAG_RE, function (all, src) {
       const fullRaw = stripAttachResizeSuffix(src, win);
@@ -2103,6 +2141,7 @@
     try { if (!win.__ngaEditorHeightHooked) installEditorHeightFallback(win); } catch (e) { /* ignore */ }
     try { if (!win.__ngaDialogBypassInstalled) installDialogBypass(win); } catch (e) { /* ignore */ }
     try { installAttachImageFallback(doc, win); } catch (e) { /* ignore */ }
+    try { installAttachSizeChoiceTracker(doc, win); } catch (e) { /* ignore */ }
     try { scanAttachImages(doc, win); } catch (e) { /* ignore */ }
 
     if (!isPostEditPage(win, doc) || !hasUploader(doc)) {
