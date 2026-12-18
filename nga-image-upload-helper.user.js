@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.6
+// @version      2.14.7
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.6';
+  const SCRIPT_VERSION = '2.14.7';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -1132,6 +1132,103 @@
     } catch (e) { /* ignore */ }
   }
 
+  // 发帖/回复/编辑防重复提交：
+  // 可视化编辑器提交、Ctrl+Enter、按钮急点等路径可能在短时间内对 /post.php 投递两次相同请求，
+  // 第二次会被站点防刷拦截并提示「你所在的网络于 XX 秒后方可发言」。这里在请求层去重：
+  // 同一份发帖内容在短时间内重复提交时不再向站点发第二次请求。
+  const POST_DEDUPE_PENDING_MS = 8000;
+  const POST_DEDUPE_OK_MS = 10000;
+  const POST_GUARD_FLAG = 'DUPLICATE_BLOCKED';
+
+  function getPostRequestInfo(req) {
+    try {
+      const u = req && req.u;
+      if (!u) return null;
+      let url = '';
+      let data = null;
+      if (typeof u === 'string') {
+        url = u;
+        data = req.a && typeof req.a === 'object' ? req.a : null;
+      } else if (typeof u === 'object' && typeof u.u === 'string') {
+        url = u.u;
+        data = (u.a && typeof u.a === 'object') ? u.a : (req.a && typeof req.a === 'object' ? req.a : null);
+      }
+      if (!url || !/\/post\.php(?:[?#]|$)/i.test(url)) return null;
+      if (!data || typeof data !== 'object' || data.action == null) return null;
+      return { url: url, data: data };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function postSubmitKey(data) {
+    const keys = ['action', 'fid', 'tid', 'pid', 'stid', 'post_subject', 'post_content',
+      'attachments', 'attachments_check', 'newvote', 'newvote_type', 'other_data'];
+    let s = '';
+    for (let i = 0; i < keys.length; i++) {
+      let v = data[keys[i]];
+      if (v === undefined || v === null) v = '';
+      s += String(v) + '\u0001';
+    }
+    return s;
+  }
+
+  function isPostSuccessResponse(d) {
+    try {
+      return !!(d && d.data && d.data.__MESSAGE && !d.data.__MESSAGE[0]);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function installPostSubmitGuard(win) {
+    if (!win || win.__ngaPostGuardInstalled) return;
+    let nuke;
+    try { nuke = win.__NUKE; } catch (e) { nuke = null; }
+    if (!nuke || typeof nuke.doRequest !== 'function') return;
+    win.__ngaPostGuardInstalled = true;
+    const origDoRequest = nuke.doRequest;
+    nuke.doRequest = function (req) {
+      let info = null;
+      try { info = getPostRequestInfo(req); } catch (e) { info = null; }
+      if (!info || !req || typeof req.f !== 'function') {
+        return origDoRequest.apply(this, arguments);
+      }
+      try {
+        const now = Date.now();
+        const key = postSubmitKey(info.data);
+        const prev = win.__ngaLastPostSubmit;
+        if (prev && prev.key === key) {
+          const age = now - (prev.at || 0);
+          const stillPending = prev.status === 'pending' && age <= POST_DEDUPE_PENDING_MS;
+          const alreadyOk = prev.status === 'ok' && age <= POST_DEDUPE_OK_MS;
+          if (stillPending || alreadyOk) {
+            log('拦截重复的发帖请求（' + (alreadyOk ? '上次已提交成功' : '上次仍在提交中') + '）');
+            if (alreadyOk) {
+              try { showToast(win, '已忽略重复提交，帖子此前已发送成功', 'info'); } catch (e) { /* ignore */ }
+              // 走站点自己的失败回调分支，显示明确提示并解锁提交状态，避免界面卡在“提交中”
+              try {
+                req.f.call(win, { data: { __MESSAGE: [POST_GUARD_FLAG, '已忽略重复提交，帖子此前已发送成功'] } });
+              } catch (e) { /* ignore */ }
+            }
+            return undefined;
+          }
+        }
+        const state = { key: key, at: now, status: 'pending' };
+        win.__ngaLastPostSubmit = state;
+        const origF = req.f;
+        req.f = function (d) {
+          try {
+            state.at = Date.now();
+            state.status = isPostSuccessResponse(d) ? 'ok' : 'err';
+          } catch (e) { /* ignore */ }
+          return origF.apply(this, arguments);
+        };
+      } catch (e) { /* ignore */ }
+      return origDoRequest.apply(this, arguments);
+    };
+  }
+
   const DEL_QUEUE_KEY = 'nga-attach-del-queue-v1';
   const DEL_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
   const DEL_TIMEOUT_MS = 10000;
@@ -2140,6 +2237,7 @@
     try { hookWysiwygToggle(win); } catch (e) { /* ignore */ }
     try { if (!win.__ngaEditorHeightHooked) installEditorHeightFallback(win); } catch (e) { /* ignore */ }
     try { if (!win.__ngaDialogBypassInstalled) installDialogBypass(win); } catch (e) { /* ignore */ }
+    try { installPostSubmitGuard(win); } catch (e) { /* ignore */ }
     try { installAttachImageFallback(doc, win); } catch (e) { /* ignore */ }
     try { installAttachSizeChoiceTracker(doc, win); } catch (e) { /* ignore */ }
     try { scanAttachImages(doc, win); } catch (e) { /* ignore */ }
