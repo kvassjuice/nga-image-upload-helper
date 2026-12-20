@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.7
+// @version      2.14.8
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.7';
+  const SCRIPT_VERSION = '2.14.8';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -55,6 +55,11 @@
   const VALUE_AUTO = '1';
   const VALUE_PNGQUANT = '5';
   const VALUE_WEBP = '8';
+
+  // 上传失败自动恢复：失败的行切到「自动压缩」并放回待上传队列重试；标记属性让 enforceRows 不再改回偏好模式
+  const UPLOAD_FALLBACK_ATTR = 'data-nga-auto-fallback';
+  const UPLOAD_RETRY_MAX = 2;
+  const UPLOAD_RETRY_RADIO = '1';
 
   function readMode() {
     try {
@@ -174,6 +179,12 @@
     }
 
     groups.forEach(function (list, name) {
+      // 上传失败自动重试的行已切到「自动压缩」，不要被 enforceRows 改回偏好模式
+      try {
+        for (let fi = 0; fi < list.length; fi++) {
+          if (list[fi].closest && list[fi].closest('[' + UPLOAD_FALLBACK_ATTR + ']')) return;
+        }
+      } catch (e) { /* ignore */ }
       if (mode === MODE_ORIGINAL) {
         let no = null;
         for (let i = 0; i < list.length; i++) {
@@ -1954,6 +1965,169 @@
     } catch (e) { /* ignore */ }
   }
 
+  // ---------- 上传结果校验与失败自动恢复 ----------
+  // NGA 上传附件走 postfunc.attachUpload：XHR 返回后 eval(responseText) 并读取全局 window.script_muti_get_var_store，
+  // 成功才调用 postfunc.add1Attach 把待上传行移入「已上传的附件」。
+  // 当服务器处理图片出错时（例如 PHP GD 报错 “gd-webp cannot allocate temporary buffer”）：
+  //   1) 响应里只有报错提示，全局变量仍是上一次上传的旧数据 → NGA 会拿旧附件数据调 add1Attach，
+  //      页面出现「已上传的附件」记录但实际是错的/无法显示；
+  //   2) 或者 eval 抛错/直接 return，待上传行留在表单里、上传按钮一直禁用。
+  // 这里在上传前清空该全局（去掉旧数据），并用 XHR loadend + 待上传行状态做失败判定：
+  // 失败时把行放回待上传队列、切到更稳妥的「自动压缩」自动重试（最多 UPLOAD_RETRY_MAX 次）。
+
+  // 记录上传 XHR 是否仍在进行（NGA 用 XMLHttpRequest 上传附件到 attach.php）
+  function installUploadXhrTracker(win) {
+    try {
+      if (win.__ngaUploadXhrTracked) return;
+      const OX = win.XMLHttpRequest;
+      if (typeof OX !== 'function') return;
+      win.__ngaUploadXhrTracked = true;
+      win.__ngaUploadXhrActive = false;
+      win.__ngaUploadXhrEndAt = 0;
+      function TrackedXHR() {
+        const xhr = new OX();
+        let isUpload = false;
+        try {
+          const origOpen = xhr.open;
+          const origSend = xhr.send;
+          xhr.open = function (method, url) {
+            try { isUpload = /attach\.php|__lib=attach|action=.*attach/i.test(String(url || '')); } catch (e) { isUpload = false; }
+            return origOpen.apply(xhr, arguments);
+          };
+          xhr.send = function () {
+            try {
+              if (isUpload) { win.__ngaUploadXhrActive = true; win.__ngaUploadXhrEndAt = 0; }
+            } catch (e) { /* ignore */ }
+            return origSend.apply(xhr, arguments);
+          };
+          xhr.addEventListener('loadend', function () {
+            try {
+              if (isUpload) { win.__ngaUploadXhrActive = false; win.__ngaUploadXhrEndAt = Date.now(); }
+            } catch (e) { /* ignore */ }
+          });
+        } catch (e) { /* ignore */ }
+        return xhr;
+      }
+      TrackedXHR.prototype = OX.prototype;
+      ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'].forEach(function (k) {
+        try { TrackedXHR[k] = OX[k]; } catch (e) { /* ignore */ }
+      });
+      win.XMLHttpRequest = TrackedXHR;
+    } catch (e) { /* ignore */ }
+  }
+
+  function pickUploadRow(pf) {
+    try {
+      const form = pf.o_attachForm;
+      const row = form && form.firstChild;
+      if (row && row.nodeType === 1 && pf.o_waitAttachList && row.parentNode === form) return row;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  // 失败重试时把该行的 auto_size 单选组改名成独立名字，避免与已上传行的 attachment_file1_auto_size 同组互相影响
+  function renameRowRadios(row) {
+    try {
+      const name = 'attachment_file' + (900000 + Math.floor(Math.random() * 90000)) + '_auto_size';
+      const radios = row.querySelectorAll('input[type="radio"][name$="_auto_size"]');
+      for (let i = 0; i < radios.length; i++) radios[i].name = name;
+    } catch (e) { /* ignore */ }
+  }
+
+  function setRowAutoSize(row, value) {
+    try {
+      const radios = row.querySelectorAll('input[type="radio"][name$="_auto_size"]');
+      let target = null;
+      for (let i = 0; i < radios.length; i++) {
+        if (radios[i].value === value) { target = radios[i]; break; }
+      }
+      if (!target) return false;
+      for (let i = 0; i < radios.length; i++) radios[i].checked = radios[i] === target;
+      try {
+        const win = (row.ownerDocument && row.ownerDocument.defaultView) || window;
+        target.dispatchEvent(new win.Event('change', { bubbles: true }));
+      } catch (e) { /* ignore */ }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // 上传失败：把待上传行从表单放回待上传队列，切「自动压缩」后自动重试；重试耗尽则保留在队列里并提示
+  function recoverFailedUpload(win, pf, row) {
+    try {
+      if (!row || !row.isConnected) return false;
+      if (!pf || !pf.o_attachForm || row.parentNode !== pf.o_attachForm) return false;
+      const retries = parseInt(row.getAttribute('data-nga-upload-retry') || '0', 10) || 0;
+      try { pf.o_attachForm.innerHTML = ''; } catch (e) { /* ignore */ }
+      renameRowRadios(row);
+      try {
+        if (pf.o_waitAttachList.firstChild) pf.o_waitAttachList.insertBefore(row, pf.o_waitAttachList.firstChild);
+        else pf.o_waitAttachList.appendChild(row);
+      } catch (e) {
+        try { pf.o_waitAttachList.appendChild(row); } catch (e2) { return false; }
+      }
+      try { if (pf.o_attachBtn) pf.o_attachBtn.disabled = null; } catch (e) { /* ignore */ }
+
+      if (retries >= UPLOAD_RETRY_MAX) {
+        showToast(win, '这张图片上传失败（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）。已放回待上传列表，请换格式或压缩图片后重试。', 'error');
+        log('上传失败且已自动重试 ' + retries + ' 次，已放弃：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
+        return false;
+      }
+      const switched = setRowAutoSize(row, UPLOAD_RETRY_RADIO);
+      try { row.setAttribute(UPLOAD_FALLBACK_ATTR, UPLOAD_RETRY_RADIO); } catch (e) { /* ignore */ }
+      row.setAttribute('data-nga-upload-retry', String(retries + 1));
+      showToast(win, '检测到上传失败（服务器未返回有效结果），已改用「自动压缩」自动重试（第 ' + (retries + 1) + ' 次）', 'warn');
+      log('上传失败，已切到自动压缩并自动重试（第 ' + (retries + 1) + ' 次）' + (switched ? '' : '（未找到 auto_size=1 单选框，按原设置重试）'));
+      win.setTimeout(function () {
+        try { pf.attachUpload(); } catch (e) { /* ignore */ }
+      }, 450);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // 监听一次上传：XHR 结束 / 超时后，若待上传行仍卡在表单里（没被 add1Attach 移入已上传列表），判定失败并恢复
+  function startUploadWatch(win, pf, row) {
+    if (!row) return;
+    const startedAt = Date.now();
+    let sawActive = false;
+    function schedule() { win.setTimeout(tick, 250); }
+    function tick() {
+      try {
+        if (!row.isConnected) return;
+        if (row.parentNode === pf.o_attachList) return; // 已成功进入「已上传的附件」
+        if (row.parentNode !== pf.o_attachForm) return; // 已被其他流程移走
+        if (win.__ngaUploadXhrActive) { sawActive = true; schedule(); return; }
+        // 本次上传的 XHR 已结束（上传可能很快，轮询没撞上 active 状态，用结束时间戳判断）
+        const xhrEnded = sawActive || (win.__ngaUploadXhrEndAt && win.__ngaUploadXhrEndAt >= startedAt);
+        if (xhrEnded) {
+          if (Date.now() - (win.__ngaUploadXhrEndAt || 0) > 400) recoverFailedUpload(win, pf, row);
+          else schedule();
+          return;
+        }
+        // 没观察到上传 XHR（例如单文件 iframe 提交，或上传尚未开始）：给更宽裕的等待时间
+        if (Date.now() - startedAt > 5000) recoverFailedUpload(win, pf, row);
+        else schedule();
+      } catch (e) { /* ignore */ }
+    }
+    schedule();
+  }
+
+  // 上传结果防御：add1Attach 收到非法 url（旧数据重放/响应缺字段）时不当成成功，直接按失败恢复
+  function installUploadResultGuard(win, pf) {
+    if (pf.__ngaAdd1AttachGuarded) return;
+    pf.__ngaAdd1AttachGuarded = true;
+    const origAdd = pf.add1Attach;
+    if (typeof origAdd !== 'function') return;
+    pf.add1Attach = function (opt, time, attach, checkSum, url, isimg, thumb) {
+      try {
+        const fresh = arguments.length <= 7; // 上传回调只传 7 个参数；载入已有附件 / 备份恢复会带 tid、pid、aid
+        if (fresh && (!url || typeof url !== 'string' || !/^mon_\d{6}\//.test(url))) {
+          if (recoverFailedUpload(win, pf, pickUploadRow(pf))) return undefined;
+        }
+      } catch (e) { /* ignore */ }
+      return origAdd.apply(this, arguments);
+    };
+  }
+
   // 钩住站点的上传函数，保证无论手动点「上传附件」还是自动上传，提交前都按偏好设置
   function hookPostfunc(win) {
     let pf;
@@ -1961,12 +2135,23 @@
     if (!pf || pf.__ngaAutoUploadHooked) return;
     pf.__ngaAutoUploadHooked = true;
 
+    try { installUploadXhrTracker(win); } catch (e) { /* ignore */ }
+    try { installUploadResultGuard(win, pf); } catch (e) { /* ignore */ }
+
     ['attachUpload', 'attachUploadSingle'].forEach(function (fnName) {
       const orig = pf[fnName];
       if (typeof orig !== 'function') return;
       pf[fnName] = function () {
         try { enforceRows(win.document, readMode()); } catch (e) { /* ignore */ }
-        return orig.apply(this, arguments);
+        // 清空上一次上传留下的全局响应数据：服务器处理失败（只返回报错、不写新数据）时，
+        // NGA 的 onload 不会拿到旧附件数据，避免把上一张图当成本次上传成功（假“已上传”）。
+        if (fnName === 'attachUpload') {
+          try { win.script_muti_get_var_store = undefined; } catch (e) { /* ignore */ }
+        }
+        const pendingRow = fnName === 'attachUpload' && pf.o_waitAttachList ? pf.o_waitAttachList.firstChild : null;
+        const r = orig.apply(this, arguments);
+        if (pendingRow) { try { startUploadWatch(win, pf, pendingRow); } catch (e) { /* ignore */ } }
+        return r;
       };
     });
 
