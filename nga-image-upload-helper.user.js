@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.8
+// @version      2.14.9
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.8';
+  const SCRIPT_VERSION = '2.14.9';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -256,7 +256,6 @@
   // 附件缩略图链接后缀：mon_xxx.jpg.thumb.jpg / .medium.jpg / .thumb_s.jpg / .thumb_ss.jpg
   // NGA 缩略图对透明 PNG / webp 经常生成失败，表现为发出来裂图或黑底；浏览器端若裂图则回退到完整大小链接
   const ATTACH_RESIZE_SUFFIX_RE = /\.(?:medium|thumb|thumb_s|thumb_ss)\.jpg(?=([?#]|$))/i;
-  const ATTACH_IMG_TAG_RE = /\[img\]([^\[\]]+?)\[\/img\]/gi;
   const ATTACH_IMG_TRIED = 'data-nga-auto-full-tried';
   const ATTACH_IMG_RETRY = 'data-nga-auto-retry';
   const ATTACH_IMG_RETRY_MAX = 3;
@@ -286,30 +285,21 @@
     return isNgaAttachRef(s, win) && ATTACH_RESIZE_SUFFIX_RE.test(s);
   }
 
-  // 将带缩略图后缀的附件链接还原为同形式的完整大小链接
-  function stripAttachResizeSuffix(src, win) {
-    const raw = String(src || '').trim();
-    if (!isNgaAttachRef(raw, win)) return '';
-    const full = raw.replace(ATTACH_RESIZE_SUFFIX_RE, '');
-    return full !== raw ? full : '';
-  }
-
-  // 将任意 NGA 附件引用（相对 ./mon_... / 绝对 https://img.../attachments/... / 带缩略图后缀）
-  // 统一解析为「完整大小」的绝对 URL
-  function resolveAttachFullUrl(win, ref) {
-    let raw = String(ref || '').trim();
+  // 将任意 NGA 附件引用（相对 ./mon_... / 绝对 https://img.../attachments/...）
+  // 解析为绝对 URL，原样保留缩略图/中等尺寸后缀，不擅自升级为完整大小
+  function resolveAttachUrl(win, ref) {
+    const raw = String(ref || '').trim();
     if (!raw) return '';
-    raw = raw.replace(/([?&])_nga_retry=[^&#]*/i, '$1').replace(/[?&]$/, '');
-    if (!isNgaAttachRef(raw, win)) return '';
-    const full = raw.replace(ATTACH_RESIZE_SUFFIX_RE, '');
+    const cleaned = raw.replace(/([?&])_nga_retry=[^&#]*/i, '$1').replace(/[?&]$/, '');
+    if (!isNgaAttachRef(cleaned, win)) return '';
     try {
       const winObj = win || window;
-      if (/^https?:\/\//i.test(full)) {
-        const u = new winObj.URL(full, winObj.location.href);
+      if (/^https?:\/\//i.test(cleaned)) {
+        const u = new winObj.URL(cleaned, winObj.location.href);
         if (u.protocol === 'http:' && winObj.location.protocol === 'https:') u.protocol = 'https:';
         return u.href;
       }
-      let path = full.replace(/^\.?\//, '');
+      let path = cleaned.replace(/^\.?\//, '');
       if (/^mon_\d{6}\//i.test(path)) path = 'attachments/' + path;
       if (!/^attachments\//i.test(path)) path = 'attachments/' + path.replace(/^\//, '');
       let host = 'img.nga.cn';
@@ -322,69 +312,16 @@
       const proto = (winObj.location && winObj.location.protocol === 'http:') ? 'http://' : 'https://';
       return proto + host + '/' + path;
     } catch (e) {
-      return full;
+      return cleaned;
     }
   }
 
-  // 插入附件时：如果站点插入的是带缩略图后缀的链接，强制改成「完整大小」原图链接
-  // 避免 NGA 缩略图生成失败 / 透明图黑底 / 已发布后图片加载不出来
-  // 用户在附件弹窗手动点「640x? / 320x240 / 130x97 / 60x45」尺寸按钮时尊重其选择，不改链接也不提示
-  const ATTACH_SIZE_BTN_RE = /^\d+\s*[x×]\s*(?:\?|\d+)$/;
-  const ATTACH_SIZE_CHOICE_TTL = 2000;
-
-  function installAttachSizeChoiceTracker(doc, win) {
-    if (!doc || !win || doc.__ngaAttachSizeChoiceHooked) return;
-    doc.__ngaAttachSizeChoiceHooked = true;
-    try {
-      doc.addEventListener('click', function (e) {
-        try {
-          let el = e && e.target;
-          while (el && el !== doc && el.nodeType === 1 && el.tagName !== 'BUTTON' && el.tagName !== 'A') {
-            el = el.parentNode;
-          }
-          if (!el || el.nodeType !== 1 || (el.tagName !== 'BUTTON' && el.tagName !== 'A')) return;
-          const label = String(el.textContent || '').trim();
-          if (ATTACH_SIZE_BTN_RE.test(label)) win.__ngaManualAttachSizeAt = Date.now();
-        } catch (err) { /* ignore */ }
-      }, true);
-    } catch (e) { /* ignore */ }
-  }
-
-  function takeManualAttachSizeChoice(win) {
-    try {
-      const at = win.__ngaManualAttachSizeAt;
-      if (!at) return false;
-      win.__ngaManualAttachSizeAt = 0;
-      return Date.now() - at <= ATTACH_SIZE_CHOICE_TTL;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  function normalizeAttachInsertText(win, txt) {
-    if (typeof txt !== 'string' || !txt || txt.indexOf('mon_') === -1) return txt;
-    // 用户刚手动点了缩略图尺寸按钮：保留所选小尺寸，不擅自改成完整大小、不弹提示
-    if (takeManualAttachSizeChoice(win)) {
-      log('用户手动选择了缩略图尺寸，保留所选链接');
-      return txt;
-    }
-    let changed = false;
-    const out = txt.replace(ATTACH_IMG_TAG_RE, function (all, src) {
-      const fullRaw = stripAttachResizeSuffix(src, win);
-      if (!fullRaw) return all;
-      changed = true;
-      return '[img]' + fullRaw + '[/img]';
-    });
-    if (!changed) return txt;
-    log('附件图片带有缩略图尺寸后缀，已改为「完整大小」链接：' + out.slice(0, 120));
-    try {
-      const now = Date.now();
-      if (!win.__ngaFullSizeNoticeAt || now - win.__ngaFullSizeNoticeAt > 5000) {
-        win.__ngaFullSizeNoticeAt = now;
-        showToast(win, '已改为「完整大小」插入，避免缩略图加载失败/黑底', 'info');
-      }
-    } catch (e) { /* ignore */ }
-    return out;
+  // 仅在缩略图实际加载失败时，才去掉缩略图后缀解析为完整大小原图（用于错误回退）
+  function resolveAttachFullUrl(win, ref) {
+    const raw = String(ref || '').trim();
+    if (!raw) return '';
+    const full = raw.replace(ATTACH_RESIZE_SUFFIX_RE, '');
+    return resolveAttachUrl(win, full);
   }
 
   // 判断图片是否在视口附近（用于救回卡在 about:blank 的 NGA 懒加载附件图）
@@ -402,14 +339,14 @@
     }
   }
 
-  // 直接加载原图，并清掉 NGA 的懒加载/缩略图属性，避免被 NGA 回调再次覆盖回旧的缩略图 URL
-  function forceLoadAttachImage(win, img, full) {
+  // 按页面原本的链接直接加载，并清掉 NGA 的懒加载属性，避免被 NGA 回调再次覆盖回旧地址
+  function forceLoadAttachImage(win, img, url) {
     try {
       img.removeAttribute('data-srclazy');
       img.removeAttribute('data-srcnolazy');
       img.setAttribute('data-nga-auto-lazy-rescued', '1');
-      img.src = full;
-      log('附件图片未自动加载，已直接改用完整大小：' + full.slice(0, 140));
+      img.src = url;
+      log('附件图片未自动加载，已直接加载：' + url.slice(0, 140));
     } catch (e) { /* ignore */ }
   }
 
@@ -478,9 +415,9 @@
   }
 
   // 读帖页面扫描：
-  // 1) NGA 懒加载属性若指向缩略图后缀，提前改回完整大小原图；
-  // 2) 可见区域（或长时间隐藏）的附件图若卡在 about:blank，直接加载原图，不依赖 NGA 的 IntersectionObserver 时机；
-  // 3) 已加载失败（complete && naturalWidth===0）的图走统一重试逻辑。
+  // 1) 不主动改写懒加载属性与缩略图链接：缩略图保持缩略图，完整大小保持完整大小；
+  // 2) 可见区域（或长时间隐藏）的附件图若卡在 about:blank，按页面原本的地址加载，不依赖 NGA 的 IntersectionObserver 时机；
+  // 3) 已加载失败（complete && naturalWidth===0）的图才走错误回退：缩略图失败 → 完整大小重试，完整大小失败 → 退避重试。
   function scanAttachImages(doc, win) {
     let imgs;
     try {
@@ -494,26 +431,16 @@
         const lazy = img.getAttribute('data-srclazy') || '';
         const nolazy = img.getAttribute('data-srcnolazy') || '';
         const org = img.getAttribute('data-srcorg') || '';
-        const fullOrg = resolveAttachFullUrl(win, org);
-        if (fullOrg) {
-          if (lazy) {
-            const lazyFull = resolveAttachFullUrl(win, lazy);
-            if (lazyFull && lazyFull !== lazy) img.setAttribute('data-srclazy', lazyFull);
-          }
-          if (nolazy) {
-            const nolazyFull = resolveAttachFullUrl(win, nolazy);
-            if (nolazyFull && nolazyFull !== nolazy) img.setAttribute('data-srcnolazy', nolazyFull);
-          }
-        }
         if (raw === '' || raw === 'about:blank') {
-          const full = fullOrg || resolveAttachFullUrl(win, lazy) || resolveAttachFullUrl(win, nolazy);
-          if (!full) continue;
+          // 优先使用页面原本要显示的地址（保留 .thumb/.medium 等后缀），不因懒加载未触发就升级为完整大小
+          const intended = resolveAttachUrl(win, org) || resolveAttachUrl(win, lazy) || resolveAttachUrl(win, nolazy);
+          if (!intended) continue;
           const pos = attachImagePosition(win, img);
           if (pos === 'visible') {
-            forceLoadAttachImage(win, img, full);
+            forceLoadAttachImage(win, img, intended);
           } else if (pos === 'hidden') {
             if (!img.__ngaAttachHiddenAt) img.__ngaAttachHiddenAt = now;
-            if (now - img.__ngaAttachHiddenAt > 1500) forceLoadAttachImage(win, img, full);
+            if (now - img.__ngaAttachHiddenAt > 1500) forceLoadAttachImage(win, img, intended);
           }
           continue;
         }
@@ -2155,27 +2082,24 @@
       };
     });
 
-    // 拦截插入编辑器的文本：站内附件图片按开关折叠，连续插入合并为同一块
+    // 拦截插入编辑器的文本：仅按开关折叠，不改写站点插入的图片链接（缩略图保持缩略图、完整大小保持完整大小）
     if (typeof pf.addText === 'function' && !pf.__ngaAddTextHooked) {
       pf.__ngaAddTextHooked = true;
       const origAddText = pf.addText;
       pf.addText = function (txt) {
-        const fixedTxt = normalizeAttachInsertText(win, txt);
-        const args = Array.prototype.slice.call(arguments);
-        if (typeof fixedTxt === 'string') args[0] = fixedTxt;
         // 可视化编辑器打开时，站点只把内容发给 iframe，不写 textarea；此处不能再改 textarea，否则内容会错位
         const wysiwygOpen = !!(this.o_wysiwyg_editor_sw && this.o_wysiwyg_editor_sw._open);
-        if (wysiwygOpen) return origAddText.apply(this, args);
+        if (wysiwygOpen) return origAddText.apply(this, arguments);
 
         const fold = readFold();
-        const img = isAttachImgText(fixedTxt);
+        const img = isAttachImgText(txt);
 
         let o = null;
         try { o = this.o_focus_content || this.o_content; } catch (e) { o = null; }
         const canPos = !!(o && typeof o.setSelectionRange === 'function');
 
         if (fold && img && !canPos) {
-          return origAddText.call(this, foldAttachImg(fixedTxt));
+          return origAddText.call(this, foldAttachImg(txt));
         }
 
         let start = 0;
@@ -2183,10 +2107,10 @@
           try { start = o.selectionStart; } catch (e) { start = 0; }
         }
 
-        const r = origAddText.apply(this, args);
+        const r = origAddText.apply(this, arguments);
 
         if (fold && img && canPos) {
-          try { foldInsertedImg(o, start, fixedTxt); } catch (e) { /* ignore */ }
+          try { foldInsertedImg(o, start, txt); } catch (e) { /* ignore */ }
         }
         return r;
       };
@@ -2424,7 +2348,6 @@
     try { if (!win.__ngaDialogBypassInstalled) installDialogBypass(win); } catch (e) { /* ignore */ }
     try { installPostSubmitGuard(win); } catch (e) { /* ignore */ }
     try { installAttachImageFallback(doc, win); } catch (e) { /* ignore */ }
-    try { installAttachSizeChoiceTracker(doc, win); } catch (e) { /* ignore */ }
     try { scanAttachImages(doc, win); } catch (e) { /* ignore */ }
 
     if (!isPostEditPage(win, doc) || !hasUploader(doc)) {
