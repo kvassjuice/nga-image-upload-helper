@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.9
+// @version      2.14.10
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.9';
+  const SCRIPT_VERSION = '2.14.10';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -56,10 +56,16 @@
   const VALUE_PNGQUANT = '5';
   const VALUE_WEBP = '8';
 
-  // 上传失败自动恢复：失败的行切到「自动压缩」并放回待上传队列重试；标记属性让 enforceRows 不再改回偏好模式
+  // 上传失败自动恢复：失败的行回到待上传队列，依次尝试不同压缩模式；标记属性让 enforceRows 不再改回偏好模式
   const UPLOAD_FALLBACK_ATTR = 'data-nga-auto-fallback';
-  const UPLOAD_RETRY_MAX = 2;
-  const UPLOAD_RETRY_RADIO = '1';
+  const UPLOAD_RETRY_MAX = 3;
+  const UPLOAD_RETRY_LADDER = [VALUE_AUTO, VALUE_ORIGINAL, VALUE_PNGQUANT, VALUE_WEBP];
+  const AUTO_SIZE_LABEL = {
+    [VALUE_ORIGINAL]: '不压缩(原图)',
+    [VALUE_AUTO]: '自动压缩',
+    [VALUE_PNGQUANT]: '压缩(pngquant)',
+    [VALUE_WEBP]: '转webp',
+  };
 
   function readMode() {
     try {
@@ -1902,7 +1908,19 @@
   // 这里在上传前清空该全局（去掉旧数据），并用 XHR loadend + 待上传行状态做失败判定：
   // 失败时把行放回待上传队列、切到更稳妥的「自动压缩」自动重试（最多 UPLOAD_RETRY_MAX 次）。
 
-  // 记录上传 XHR 是否仍在进行（NGA 用 XMLHttpRequest 上传附件到 attach.php）
+  // 记录上传 XHR 是否仍在进行，并抓取服务端报错摘要（如 gd-webp 内存不足）用于失败提示
+  function captureUploadErrorResponse(win, xhr) {
+    try {
+      const status = xhr.status || 0;
+      const raw = String(xhr.responseText || '');
+      if (!raw) return;
+      const plain = raw.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+      const m = /(?:gd-webp[^，。;；\n]{0,80}|cannot allocate[^，。;；\n]{0,80}|上传失败[^，。;；\n]{0,60}|服务器错误[^，。;；\n]{0,60}|error[:：][^，。;；\n]{0,60})/i.exec(plain);
+      const snippet = (m ? m[0] : (status >= 400 ? plain.slice(0, 100) : '')).trim().slice(0, 120);
+      if (snippet) win.__ngaUploadLastError = snippet;
+    } catch (e) { /* ignore */ }
+  }
+
   function installUploadXhrTracker(win) {
     try {
       if (win.__ngaUploadXhrTracked) return;
@@ -1911,6 +1929,7 @@
       win.__ngaUploadXhrTracked = true;
       win.__ngaUploadXhrActive = false;
       win.__ngaUploadXhrEndAt = 0;
+      win.__ngaUploadLastError = '';
       function TrackedXHR() {
         const xhr = new OX();
         let isUpload = false;
@@ -1923,13 +1942,27 @@
           };
           xhr.send = function () {
             try {
-              if (isUpload) { win.__ngaUploadXhrActive = true; win.__ngaUploadXhrEndAt = 0; }
+              if (isUpload) {
+                win.__ngaUploadXhrActive = true;
+                win.__ngaUploadXhrEndAt = 0;
+                win.__ngaUploadLastError = '';
+              }
             } catch (e) { /* ignore */ }
             return origSend.apply(xhr, arguments);
           };
+          xhr.addEventListener('readystatechange', function () {
+            try { if (isUpload && xhr.readyState === 4) captureUploadErrorResponse(win, xhr); } catch (e) { /* ignore */ }
+          });
+          xhr.addEventListener('load', function () {
+            try { if (isUpload) captureUploadErrorResponse(win, xhr); } catch (e) { /* ignore */ }
+          });
           xhr.addEventListener('loadend', function () {
             try {
-              if (isUpload) { win.__ngaUploadXhrActive = false; win.__ngaUploadXhrEndAt = Date.now(); }
+              if (isUpload) {
+                captureUploadErrorResponse(win, xhr);
+                win.__ngaUploadXhrActive = false;
+                win.__ngaUploadXhrEndAt = Date.now();
+              }
             } catch (e) { /* ignore */ }
           });
         } catch (e) { /* ignore */ }
@@ -1961,6 +1994,22 @@
     } catch (e) { /* ignore */ }
   }
 
+  function currentRowAutoSize(row) {
+    try {
+      const radios = row.querySelectorAll('input[type="radio"][name$="_auto_size"]');
+      for (let i = 0; i < radios.length; i++) if (radios[i].checked) return radios[i].value;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function rowHasAutoSizeValue(row, value) {
+    try {
+      const radios = row.querySelectorAll('input[type="radio"][name$="_auto_size"]');
+      for (let i = 0; i < radios.length; i++) if (radios[i].value === value) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
   function setRowAutoSize(row, value) {
     try {
       const radios = row.querySelectorAll('input[type="radio"][name$="_auto_size"]');
@@ -1978,12 +2027,14 @@
     } catch (e) { return false; }
   }
 
-  // 上传失败：把待上传行从表单放回待上传队列，切「自动压缩」后自动重试；重试耗尽则保留在队列里并提示
+  // 上传失败：把待上传行放回待上传队列，依次尝试不同压缩模式；重试耗尽则保留在队列里并提示服务端报错摘要
   function recoverFailedUpload(win, pf, row) {
     try {
       if (!row || !row.isConnected) return false;
       if (!pf || !pf.o_attachForm || row.parentNode !== pf.o_attachForm) return false;
       const retries = parseInt(row.getAttribute('data-nga-upload-retry') || '0', 10) || 0;
+      const reason = String(win.__ngaUploadLastError || '').trim();
+      const reasonText = reason ? '（服务端：' + reason + '）' : '';
       try { pf.o_attachForm.innerHTML = ''; } catch (e) { /* ignore */ }
       renameRowRadios(row);
       try {
@@ -1994,16 +2045,29 @@
       }
       try { if (pf.o_attachBtn) pf.o_attachBtn.disabled = null; } catch (e) { /* ignore */ }
 
-      if (retries >= UPLOAD_RETRY_MAX) {
-        showToast(win, '这张图片上传失败（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）。已放回待上传列表，请换格式或压缩图片后重试。', 'error');
-        log('上传失败且已自动重试 ' + retries + ' 次，已放弃：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
+      const tried = new Set(String(row.getAttribute('data-nga-upload-tried') || '').split(',').filter(Boolean));
+      if (!tried.size) {
+        const cur = currentRowAutoSize(row);
+        if (cur) tried.add(cur);
+      }
+      let nextMode = null;
+      for (let i = 0; i < UPLOAD_RETRY_LADDER.length; i += 1) {
+        const candidate = UPLOAD_RETRY_LADDER[i];
+        if (!tried.has(candidate) && rowHasAutoSizeValue(row, candidate)) { nextMode = candidate; break; }
+      }
+      if (retries >= UPLOAD_RETRY_MAX || !nextMode) {
+        showToast(win, '这张图片上传失败（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）' + reasonText + '。已放回待上传列表，建议把图片缩到 2048px 以内或转 JPEG 后重试。', 'error');
+        log('上传失败且已自动重试 ' + retries + ' 次，已放弃' + reasonText + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
         return false;
       }
-      const switched = setRowAutoSize(row, UPLOAD_RETRY_RADIO);
-      try { row.setAttribute(UPLOAD_FALLBACK_ATTR, UPLOAD_RETRY_RADIO); } catch (e) { /* ignore */ }
+      tried.add(nextMode);
+      row.setAttribute('data-nga-upload-tried', Array.from(tried).join(','));
+      const switched = setRowAutoSize(row, nextMode);
+      try { row.setAttribute(UPLOAD_FALLBACK_ATTR, nextMode); } catch (e) { /* ignore */ }
       row.setAttribute('data-nga-upload-retry', String(retries + 1));
-      showToast(win, '检测到上传失败（服务器未返回有效结果），已改用「自动压缩」自动重试（第 ' + (retries + 1) + ' 次）', 'warn');
-      log('上传失败，已切到自动压缩并自动重试（第 ' + (retries + 1) + ' 次）' + (switched ? '' : '（未找到 auto_size=1 单选框，按原设置重试）'));
+      const label = AUTO_SIZE_LABEL[nextMode] || nextMode;
+      showToast(win, '检测到上传失败' + reasonText + '，已改用「' + label + '」自动重试（第 ' + (retries + 1) + ' 次）', 'warn');
+      log('上传失败，已切到「' + label + '」并自动重试（第 ' + (retries + 1) + ' 次）' + (switched ? '' : '（未找到对应单选框，按原设置重试）'));
       win.setTimeout(function () {
         try { pf.attachUpload(); } catch (e) { /* ignore */ }
       }, 450);
