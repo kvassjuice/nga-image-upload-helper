@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.12
+// @version      2.14.13
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.12';
+  const SCRIPT_VERSION = '2.14.13';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -66,11 +66,13 @@
     [VALUE_PNGQUANT]: '压缩(pngquant)',
     [VALUE_WEBP]: '转webp',
   };
-  // 服务端 gd-webp / 临时缓冲区报错多因原图分辨率过大（GD 按像素分配内存）；重试前用 canvas 逐级缩小
+  // 服务端 gd-webp / 临时缓冲区报错来自 GD 内存分配失败：重试前用 canvas 转码/逐级缩小
+  // 不透明图（含不带透明通道的 PNG）一律输出 JPEG 大幅减小体积；透明图保持 PNG，最后一级合成白底 JPEG
   const UPLOAD_COMPRESS_STAGES = [
-    { maxDim: 2048, quality: 0.86 },
-    { maxDim: 1600, quality: 0.78 },
-    { maxDim: 1280, quality: 0.70 },
+    { maxDim: 2048, quality: 0.88 },
+    { maxDim: 1600, quality: 0.82 },
+    { maxDim: 1280, quality: 0.75 },
+    { maxDim: 1024, quality: 0.68, flatten: true },
   ];
   const NGA_UPLOAD_ERROR_LABELS = {
     1: '附件上传关闭', 2: '附件上传版面错误', 3: '账号验证超时', 4: '文件上传错误',
@@ -2064,8 +2066,9 @@
     } catch (e) { return false; }
   }
 
-  // 把待上传图片用 canvas 逐级缩小（JPEG/PNG，保留透明图 PNG），写回行对象的 __file.__dataUrl，
-  // 走 NGA 原生 dataUrl 上传分支。仅在服务器处理原图失败（如 gd-webp 内存不足）时调用。
+  // 把待上传图片用 canvas 重新编码并逐级缩小：按实际像素判断是否含透明，
+  // 不透明的 PNG 也转成 JPEG（体积小一个数量级，避开服务端 PNG 转码内存错误）；
+  // 写回 row.__file.__dataUrl，走 NGA 原生 base64 上传分支。仅在服务器处理原图失败时调用。
   function compressRowImage(win, row, step, callback) {
     let finished = false;
     function done(ok, info) {
@@ -2110,10 +2113,26 @@
             if (!ctx) return done(false);
             ctx.imageSmoothingEnabled = true;
             try { ctx.imageSmoothingQuality = 'high'; } catch (e) { /* ignore */ }
-            ctx.drawImage(im, 0, 0, tw, th);
-            const keepAlpha = /png|webp/i.test(type);
-            const outMime = keepAlpha ? 'image/png' : 'image/jpeg';
-            const dataUrl = keepAlpha
+            let hasAlpha = false;
+            if (/png|webp/i.test(type)) {
+              ctx.drawImage(im, 0, 0, tw, th);
+              try {
+                const pixels = ctx.getImageData(0, 0, tw, th).data;
+                for (let i = 3; i < pixels.length; i += 4) {
+                  if (pixels[i] < 255) { hasAlpha = true; break; }
+                }
+              } catch (e) { hasAlpha = true; }
+            }
+            const outMime = (hasAlpha && !step.flatten) ? 'image/png' : 'image/jpeg';
+            if (outMime === 'image/jpeg') {
+              ctx.clearRect(0, 0, tw, th);
+              if (hasAlpha) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, tw, th);
+              }
+              ctx.drawImage(im, 0, 0, tw, th);
+            }
+            const dataUrl = outMime === 'image/png'
               ? canvas.toDataURL('image/png')
               : canvas.toDataURL('image/jpeg', step.quality);
             try { canvas.width = 1; canvas.height = 1; } catch (e) { /* ignore */ }
@@ -2122,7 +2141,14 @@
             const base = String(file.name || 'image').replace(/\.[a-zA-Z0-9]+$/, '') || 'image';
             const size = Math.floor(Math.max(0, dataUrl.length - prefix.length) * 3 / 4);
             row.__file = { name: base, type: outMime, size: size, __dataUrl: dataUrl };
-            done(true, { mime: outMime, width: tw, height: th, size: size });
+            done(true, {
+              mime: outMime,
+              width: tw,
+              height: th,
+              size: size,
+              resized: tw !== w || th !== h,
+              flattened: hasAlpha && outMime === 'image/jpeg',
+            });
           } catch (e) { done(false); }
         };
         im.onerror = function () { done(false); };
@@ -2142,7 +2168,7 @@
     } else {
       tail = '未能自动压缩或切换上传模式';
     }
-    showToast(win, '这张图片上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。可把图片缩到 1280px 以内或换格式后手动重试。', 'error');
+    showToast(win, '这张图片上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。可把图片压到 1MB 以内、缩到 1280px 以内或转成 JPEG 后重试。', 'error');
     log('上传失败，' + tail + reasonPart + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
   }
 
@@ -2202,11 +2228,20 @@
           }
           row.setAttribute('data-nga-upload-retry', String(retries + 1));
           let msg = '检测到上传失败' + reasonText + '，';
+          const curMode = currentRowAutoSize(row) || VALUE_AUTO;
           if (compressed && step) {
             const fmt = info && info.mime === 'image/png' ? 'PNG' : 'JPEG';
-            const dims = info && info.width ? '（' + info.width + '×' + info.height + '，' + fmt + '）' : '';
-            msg += '已把图片缩到 ' + step.maxDim + 'px 以内' + dims + '并';
-            msg += modeNote ? modeNote + '自动重试' : '按当前模式自动重试';
+            let desc = '';
+            if (info && info.width) {
+              const kb = info.size ? '，约 ' + Math.max(1, Math.round(info.size / 1024)) + ' KB' : '';
+              desc = '（' + info.width + '×' + info.height + kb + (info.flattened ? '，透明底已合成白底' : '') + '）';
+            }
+            if (info && info.resized) {
+              msg += '已把图片缩到 ' + step.maxDim + 'px 以内并转为 ' + fmt + desc + '，';
+            } else {
+              msg += '已把图片转为 ' + fmt + desc + '，';
+            }
+            msg += modeNote ? modeNote + '自动重试' : '按「' + (AUTO_SIZE_LABEL[curMode] || curMode) + '」模式自动重试';
           } else {
             msg += '已' + modeNote + '自动重试';
           }
