@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.10
+// @version      2.14.12
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.10';
+  const SCRIPT_VERSION = '2.14.12';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -56,15 +56,26 @@
   const VALUE_PNGQUANT = '5';
   const VALUE_WEBP = '8';
 
-  // 上传失败自动恢复：失败的行回到待上传队列，依次尝试不同压缩模式；标记属性让 enforceRows 不再改回偏好模式
+  // 上传失败自动恢复：失败的行回到待上传队列，依次压缩图片尺寸 / 尝试不同压缩模式；标记属性让 enforceRows 不再改回偏好模式
   const UPLOAD_FALLBACK_ATTR = 'data-nga-auto-fallback';
-  const UPLOAD_RETRY_MAX = 3;
+  const UPLOAD_RETRY_MAX = 4;
   const UPLOAD_RETRY_LADDER = [VALUE_AUTO, VALUE_ORIGINAL, VALUE_PNGQUANT, VALUE_WEBP];
   const AUTO_SIZE_LABEL = {
     [VALUE_ORIGINAL]: '不压缩(原图)',
     [VALUE_AUTO]: '自动压缩',
     [VALUE_PNGQUANT]: '压缩(pngquant)',
     [VALUE_WEBP]: '转webp',
+  };
+  // 服务端 gd-webp / 临时缓冲区报错多因原图分辨率过大（GD 按像素分配内存）；重试前用 canvas 逐级缩小
+  const UPLOAD_COMPRESS_STAGES = [
+    { maxDim: 2048, quality: 0.86 },
+    { maxDim: 1600, quality: 0.78 },
+    { maxDim: 1280, quality: 0.70 },
+  ];
+  const NGA_UPLOAD_ERROR_LABELS = {
+    1: '附件上传关闭', 2: '附件上传版面错误', 3: '账号验证超时', 4: '文件上传错误',
+    5: '无上传文件', 6: '文件类型错误', 7: '附件名过长', 8: '附件说明过长', 9: '附件过大',
+    10: '无法创建临时文件', 13: '发帖数超过5方可上传附件', 100: '未知错误',
   };
 
   function readMode() {
@@ -1908,15 +1919,41 @@
   // 这里在上传前清空该全局（去掉旧数据），并用 XHR loadend + 待上传行状态做失败判定：
   // 失败时把行放回待上传队列、切到更稳妥的「自动压缩」自动重试（最多 UPLOAD_RETRY_MAX 次）。
 
-  // 记录上传 XHR 是否仍在进行，并抓取服务端报错摘要（如 gd-webp 内存不足）用于失败提示
+  function extractUploadServerError(raw, status) {
+    try {
+      const plain = String(raw || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ')
+        .replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+      if (plain) {
+        const codeM = /["']?error_code["']?\s*[:=]\s*(\d+)/i.exec(plain);
+        const code = codeM ? Number(codeM[1]) : 0;
+        if (code > 0) {
+          const label = NGA_UPLOAD_ERROR_LABELS[code];
+          return 'NGA 上传错误 ' + code + (label ? '：' + label : '');
+        }
+        const msgM = /["']?error["']?\s*[:=]\s*"((?:\\.|[^"\\]){1,160})"/i.exec(plain);
+        if (msgM) {
+          let msg = msgM[1];
+          try { msg = JSON.parse('"' + msg + '"'); } catch (e) { /* ignore */ }
+          msg = String(msg || '').trim();
+          if (msg && msg !== '0' && msg !== 'null') return msg.slice(0, 140);
+        }
+        const phrase = /(?:gd-webp[^，。;；\n]{0,90}|cannot allocate[^，。;；\n]{0,90}|无法创建临时文件[^，。;；\n]{0,60}|附件过大[^，。;；\n]{0,60}|上传失败[^，。;；\n]{0,60}|服务器错误[^，。;；\n]{0,60})/i.exec(plain);
+        if (phrase) return phrase[0].slice(0, 140);
+        if (status >= 400) return ('HTTP ' + status + ' ' + plain).slice(0, 140);
+        if (plain.length <= 260 && /(?:错误|失败|无法|异常|过大|超限|禁止|关闭|超时)/.test(plain)) return plain.slice(0, 140);
+      }
+      if (status >= 400) return 'HTTP ' + status;
+      if (status === 0) return '网络错误或无响应';
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  // 记录上传 XHR 是否仍在进行，并抓取服务端报错摘要（如 gd-webp 内存不足、error_code）用于失败提示
   function captureUploadErrorResponse(win, xhr) {
     try {
       const status = xhr.status || 0;
       const raw = String(xhr.responseText || '');
-      if (!raw) return;
-      const plain = raw.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
-      const m = /(?:gd-webp[^，。;；\n]{0,80}|cannot allocate[^，。;；\n]{0,80}|上传失败[^，。;；\n]{0,60}|服务器错误[^，。;；\n]{0,60}|error[:：][^，。;；\n]{0,60})/i.exec(plain);
-      const snippet = (m ? m[0] : (status >= 400 ? plain.slice(0, 100) : '')).trim().slice(0, 120);
+      const snippet = extractUploadServerError(raw, status);
       if (snippet) win.__ngaUploadLastError = snippet;
     } catch (e) { /* ignore */ }
   }
@@ -2027,14 +2064,102 @@
     } catch (e) { return false; }
   }
 
-  // 上传失败：把待上传行放回待上传队列，依次尝试不同压缩模式；重试耗尽则保留在队列里并提示服务端报错摘要
+  // 把待上传图片用 canvas 逐级缩小（JPEG/PNG，保留透明图 PNG），写回行对象的 __file.__dataUrl，
+  // 走 NGA 原生 dataUrl 上传分支。仅在服务器处理原图失败（如 gd-webp 内存不足）时调用。
+  function compressRowImage(win, row, step, callback) {
+    let finished = false;
+    function done(ok, info) {
+      if (finished) return;
+      finished = true;
+      callback(!!ok, info || null);
+    }
+    try {
+      const file = row && row.__file;
+      if (!file) return done(false);
+      const type = String(file.type || '');
+      if (!/^image\//i.test(type) || /gif|svg/i.test(type)) return done(false);
+      const doc = row.ownerDocument || win.document;
+      const readDataUrl = function (next) {
+        if (file.__dataUrl) { next(String(file.__dataUrl)); return; }
+        const FR = win.FileReader || window.FileReader;
+        if (!FR) { next(''); return; }
+        try {
+          const reader = new FR();
+          reader.onload = function () { try { next(String(reader.result || '')); } catch (e) { next(''); } };
+          reader.onerror = function () { next(''); };
+          reader.readAsDataURL(file);
+        } catch (e) { next(''); }
+      };
+      readDataUrl(function (src) {
+        if (!src || !/^data:image\//i.test(src)) return done(false);
+        const Img = win.Image || window.Image;
+        if (!Img) return done(false);
+        const im = new Img();
+        im.onload = function () {
+          try {
+            const w = im.naturalWidth || im.width || 0;
+            const h = im.naturalHeight || im.height || 0;
+            if (!w || !h) return done(false);
+            const scale = Math.min(1, step.maxDim / Math.max(w, h));
+            const tw = Math.max(1, Math.round(w * scale));
+            const th = Math.max(1, Math.round(h * scale));
+            const canvas = doc.createElement('canvas');
+            canvas.width = tw;
+            canvas.height = th;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return done(false);
+            ctx.imageSmoothingEnabled = true;
+            try { ctx.imageSmoothingQuality = 'high'; } catch (e) { /* ignore */ }
+            ctx.drawImage(im, 0, 0, tw, th);
+            const keepAlpha = /png|webp/i.test(type);
+            const outMime = keepAlpha ? 'image/png' : 'image/jpeg';
+            const dataUrl = keepAlpha
+              ? canvas.toDataURL('image/png')
+              : canvas.toDataURL('image/jpeg', step.quality);
+            try { canvas.width = 1; canvas.height = 1; } catch (e) { /* ignore */ }
+            const prefix = 'data:' + outMime + ';base64,';
+            if (!dataUrl || dataUrl.indexOf(prefix) !== 0) return done(false);
+            const base = String(file.name || 'image').replace(/\.[a-zA-Z0-9]+$/, '') || 'image';
+            const size = Math.floor(Math.max(0, dataUrl.length - prefix.length) * 3 / 4);
+            row.__file = { name: base, type: outMime, size: size, __dataUrl: dataUrl };
+            done(true, { mime: outMime, width: tw, height: th, size: size });
+          } catch (e) { done(false); }
+        };
+        im.onerror = function () { done(false); };
+        try { im.src = src; } catch (e) { done(false); }
+      });
+    } catch (e) { done(false); }
+  }
+
+  function showFinalUploadFailure(win, row, retries, reasonText) {
+    const compressed = parseInt(row.getAttribute('data-nga-upload-compress') || '0', 10) || 0;
+    const reasonPart = reasonText || '（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）';
+    let tail;
+    if (retries > 0) {
+      tail = compressed > 0
+        ? '已自动压缩并重试 ' + retries + ' 次仍失败'
+        : '已自动重试 ' + retries + ' 次仍失败';
+    } else {
+      tail = '未能自动压缩或切换上传模式';
+    }
+    showToast(win, '这张图片上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。可把图片缩到 1280px 以内或换格式后手动重试。', 'error');
+    log('上传失败，' + tail + reasonPart + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
+  }
+
+  // 上传失败：把待上传行放回待上传队列；优先用 canvas 缩小图片（解决 gd-webp 缓冲区/内存错误），
+  // 同时依次尝试不同 auto_size 压缩模式；仍失败则保留在队列里并提示服务端报错摘要。
   function recoverFailedUpload(win, pf, row) {
     try {
       if (!row || !row.isConnected) return false;
       if (!pf || !pf.o_attachForm || row.parentNode !== pf.o_attachForm) return false;
       const retries = parseInt(row.getAttribute('data-nga-upload-retry') || '0', 10) || 0;
-      const reason = String(win.__ngaUploadLastError || '').trim();
+      const reason = String(win.__ngaUploadLastError || '服务器未返回有效附件数据').trim();
       const reasonText = reason ? '（服务端：' + reason + '）' : '';
+      if (retries >= UPLOAD_RETRY_MAX) {
+        showFinalUploadFailure(win, row, retries, reasonText);
+        return false;
+      }
+
       try { pf.o_attachForm.innerHTML = ''; } catch (e) { /* ignore */ }
       renameRowRadios(row);
       try {
@@ -2055,22 +2180,59 @@
         const candidate = UPLOAD_RETRY_LADDER[i];
         if (!tried.has(candidate) && rowHasAutoSizeValue(row, candidate)) { nextMode = candidate; break; }
       }
-      if (retries >= UPLOAD_RETRY_MAX || !nextMode) {
-        showToast(win, '这张图片上传失败（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）' + reasonText + '。已放回待上传列表，建议把图片缩到 2048px 以内或转 JPEG 后重试。', 'error');
-        log('上传失败且已自动重试 ' + retries + ' 次，已放弃' + reasonText + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
-        return false;
+
+      const stage = parseInt(row.getAttribute('data-nga-upload-compress') || '0', 10) || 0;
+      const step = stage < UPLOAD_COMPRESS_STAGES.length ? UPLOAD_COMPRESS_STAGES[stage] : null;
+
+      const finishRetry = function (compressed, info) {
+        try {
+          let modeNote = '';
+          if (nextMode !== null) {
+            tried.add(nextMode);
+            row.setAttribute('data-nga-upload-tried', Array.from(tried).join(','));
+            setRowAutoSize(row, nextMode);
+            try { row.setAttribute(UPLOAD_FALLBACK_ATTR, nextMode); } catch (e) { /* ignore */ }
+            modeNote = '改用「' + (AUTO_SIZE_LABEL[nextMode] || nextMode) + '」';
+          } else if (compressed) {
+            const cur = currentRowAutoSize(row) || VALUE_AUTO;
+            try { row.setAttribute(UPLOAD_FALLBACK_ATTR, cur); } catch (e) { /* ignore */ }
+          } else {
+            showFinalUploadFailure(win, row, retries, reasonText);
+            return;
+          }
+          row.setAttribute('data-nga-upload-retry', String(retries + 1));
+          let msg = '检测到上传失败' + reasonText + '，';
+          if (compressed && step) {
+            const fmt = info && info.mime === 'image/png' ? 'PNG' : 'JPEG';
+            const dims = info && info.width ? '（' + info.width + '×' + info.height + '，' + fmt + '）' : '';
+            msg += '已把图片缩到 ' + step.maxDim + 'px 以内' + dims + '并';
+            msg += modeNote ? modeNote + '自动重试' : '按当前模式自动重试';
+          } else {
+            msg += '已' + modeNote + '自动重试';
+          }
+          msg += '（第 ' + (retries + 1) + ' 次）';
+          showToast(win, msg, 'warn');
+          log('上传失败重试：' + msg);
+          win.setTimeout(function () {
+            try { pf.attachUpload(); } catch (e) { /* ignore */ }
+          }, 450);
+        } catch (e) {
+          showFinalUploadFailure(win, row, retries + 1, reasonText);
+        }
+      };
+
+      if (step) {
+        compressRowImage(win, row, step, function (ok, info) {
+          try {
+            if (ok) row.setAttribute('data-nga-upload-compress', String(stage + 1));
+            finishRetry(!!ok, info);
+          } catch (e) {
+            showFinalUploadFailure(win, row, retries + 1, reasonText);
+          }
+        });
+        return true;
       }
-      tried.add(nextMode);
-      row.setAttribute('data-nga-upload-tried', Array.from(tried).join(','));
-      const switched = setRowAutoSize(row, nextMode);
-      try { row.setAttribute(UPLOAD_FALLBACK_ATTR, nextMode); } catch (e) { /* ignore */ }
-      row.setAttribute('data-nga-upload-retry', String(retries + 1));
-      const label = AUTO_SIZE_LABEL[nextMode] || nextMode;
-      showToast(win, '检测到上传失败' + reasonText + '，已改用「' + label + '」自动重试（第 ' + (retries + 1) + ' 次）', 'warn');
-      log('上传失败，已切到「' + label + '」并自动重试（第 ' + (retries + 1) + ' 次）' + (switched ? '' : '（未找到对应单选框，按原设置重试）'));
-      win.setTimeout(function () {
-        try { pf.attachUpload(); } catch (e) { /* ignore */ }
-      }, 450);
+      finishRetry(false, null);
       return true;
     } catch (e) { return false; }
   }
@@ -2095,7 +2257,10 @@
           return;
         }
         // 没观察到上传 XHR（例如单文件 iframe 提交，或上传尚未开始）：给更宽裕的等待时间
-        if (Date.now() - startedAt > 5000) recoverFailedUpload(win, pf, row);
+        if (Date.now() - startedAt > 5000) {
+          if (!win.__ngaUploadLastError) win.__ngaUploadLastError = '未检测到上传响应（可能网络超时或请求被拦截）';
+          recoverFailedUpload(win, pf, row);
+        }
         else schedule();
       } catch (e) { /* ignore */ }
     }
