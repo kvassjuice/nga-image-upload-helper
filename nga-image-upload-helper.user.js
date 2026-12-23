@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.14
+// @version      2.14.15
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.14';
+  const SCRIPT_VERSION = '2.14.15';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -2359,23 +2359,39 @@
     schedule();
   }
 
-  // 上传结果防御：add1Attach 收到非法 url（旧数据重放/响应缺字段）时不当成成功，直接按失败恢复
+  // 上传结果防御：add1Attach 收到非法 url（旧数据重放/响应缺字段）时不当成成功，直接按失败恢复。
+  // 注意：站点 add1Attach 还挂载了 .sub / .getDispThumb 静态方法（内部会用 this.add1Attach.sub / getDispThumb），
+  // 包装函数必须把它们一并复制过来，否则服务端已成功却在 add1Attach 内抛 TypeError，被误判为上传失败。
   function installUploadResultGuard(win, pf) {
     if (pf.__ngaAdd1AttachGuarded) return;
     pf.__ngaAdd1AttachGuarded = true;
     const origAdd = pf.add1Attach;
     if (typeof origAdd !== 'function') return;
-    pf.add1Attach = function (opt, time, attach, checkSum, url, isimg, thumb) {
+    const wrapped = function (opt, time, attach, checkSum, url, isimg, thumb) {
       try {
         const fresh = arguments.length <= 7; // 上传回调只传 7 个参数；载入已有附件 / 备份恢复会带 tid、pid、aid
-        const validUrl = typeof url === 'string' && /(?:^|[\/])mon_\d{4,8}\/\d{1,2}\/[^\s]+/.test(url);
+        const validUrl = typeof url === 'string' && url.trim().length > 0 && url.length <= 300 && !/[\s<>"']/.test(url);
         if (fresh && !validUrl) {
           if (!win.__ngaUploadLastError) win.__ngaUploadLastError = '服务端返回的附件地址无效（' + String(url || '空') + '）';
           if (recoverFailedUpload(win, pf, pickUploadRow(pf))) return undefined;
         }
       } catch (e) { /* ignore */ }
-      return origAdd.apply(this, arguments);
+      try {
+        return origAdd.apply(this, arguments);
+      } catch (err) {
+        try { win.__ngaUploadLastError = 'add1Attach 处理失败：' + ((err && err.message) ? err.message : String(err)); } catch (e) { /* ignore */ }
+        try { if (recoverFailedUpload(win, pf, pickUploadRow(pf))) return undefined; } catch (e) { /* ignore */ }
+        throw err;
+      }
     };
+    try {
+      Object.keys(origAdd).forEach(function (k) {
+        try { wrapped[k] = origAdd[k]; } catch (e) { /* ignore */ }
+      });
+      if (typeof origAdd.sub === 'function') wrapped.sub = origAdd.sub;
+      if (typeof origAdd.getDispThumb === 'function') wrapped.getDispThumb = origAdd.getDispThumb;
+    } catch (e) { /* ignore */ }
+    pf.add1Attach = wrapped;
   }
 
   // 钩住站点的上传函数，保证无论手动点「上传附件」还是自动上传，提交前都按偏好设置
