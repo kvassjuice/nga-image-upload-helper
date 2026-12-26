@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.17
+// @version      2.14.18
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.17';
+  const SCRIPT_VERSION = '2.14.18';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -1093,7 +1093,7 @@
   // 同一份发帖内容在短时间内重复提交时不再向站点发第二次请求。
   const POST_DEDUPE_PENDING_MS = 8000;
   const POST_DEDUPE_OK_MS = 10000;
-  const POST_SUBMIT_TIMEOUT_MS = 12000;
+  const POST_SUBMIT_TIMEOUT_MS = 15000;
   const POST_GUARD_FLAG = 'DUPLICATE_BLOCKED';
 
   function getPostRequestInfo(req) {
@@ -1151,6 +1151,12 @@
         return origDoRequest.apply(this, arguments);
       }
       const isModify = String(info.data.action || '') === 'modify';
+      // 编辑已有帖子（action=modify）完全交给站点原逻辑：不包裹回调、不挂看门狗、不做去重。
+      // NGA 主楼编辑（尤其带图片）常会进入平台审核，响应可能很慢；任何客户端改写都可能
+      // 吞掉迟到的真实成功回调，让页面停在旧状态或被误判失败。
+      if (isModify) {
+        return origDoRequest.apply(this, arguments);
+      }
       try {
         const now = Date.now();
         const key = postSubmitKey(info.data);
@@ -1189,12 +1195,12 @@
           } catch (e) { /* ignore */ }
           return origF.apply(this, arguments);
         };
-        // 提交长时间无响应时主动解锁按钮并提示可重试，避免带图片编辑时页面永久卡在“提交中”
+        // 提交长时间无响应时只解锁按钮并提示，不伪造回调、不吞掉迟到的真实响应：
+        // 否则服务器稍后返回成功时，真实回调会因 finished=true 被丢弃，界面与站点状态不一致。
         state.watchdogTimer = win.setTimeout(function () {
           if (finished) return;
           try { if (req.b) { req.b.disabled = false; req.b.__submiting = false; } } catch (e) { /* ignore */ }
-          try { showToast(win, '提交等待超时，已解锁可重试；带图片时请先确认附件已全部上传', 'warn'); } catch (e) { /* ignore */ }
-          try { req.f.call(win, { data: { __MESSAGE: ['POST ERROR 网络错误 可尝试再次提交'] } }); } catch (e) { /* ignore */ }
+          try { showToast(win, '提交等待较久，已解锁按钮；如服务器稍后返回仍会正常处理。带图片时请确认附件已全部上传', 'warn'); } catch (e) { /* ignore */ }
         }, POST_SUBMIT_TIMEOUT_MS);
       } catch (e) { /* ignore */ }
       return origDoRequest.apply(this, arguments);
