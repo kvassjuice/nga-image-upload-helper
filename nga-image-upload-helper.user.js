@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.16
+// @version      2.14.17
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.16';
+  const SCRIPT_VERSION = '2.14.17';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -189,9 +189,14 @@
     }
     if (!radios.length) return;
 
+    // 已上传行（#uploadedattach）的单选按钮不参与待上传模式设置，
+    // 否则与待上传行同名时会误判“已选中”，导致新图片提交时缺少 auto_size 参数
+    let waitList = null;
+    try { waitList = doc.getElementById('waituploadattach'); } catch (e) { waitList = null; }
     const groups = new Map();
     for (let i = 0; i < radios.length; i++) {
       const r = radios[i];
+      if (waitList && !waitList.contains(r)) continue;
       const name = r.getAttribute('name') || '';
       if (!RADIO_NAME_RE.test(name)) continue;
       if (!groups.has(name)) groups.set(name, []);
@@ -1088,8 +1093,8 @@
   // 同一份发帖内容在短时间内重复提交时不再向站点发第二次请求。
   const POST_DEDUPE_PENDING_MS = 8000;
   const POST_DEDUPE_OK_MS = 10000;
+  const POST_SUBMIT_TIMEOUT_MS = 12000;
   const POST_GUARD_FLAG = 'DUPLICATE_BLOCKED';
-  const POST_GUARD_TOAST = 'DUPLICATE_BLOCKED_TOAST';
 
   function getPostRequestInfo(req) {
     try {
@@ -1145,16 +1150,14 @@
       if (!info || !req || typeof req.f !== 'function') {
         return origDoRequest.apply(this, arguments);
       }
-      // 编辑已有帖子（action=modify）不做任何拦截：NGA 编辑提交可能在同一窗口连续发起相同参数的请求，
-      // 任何去重/吞掉回调都会让编辑页停在“提交中”或空白页，宁可允许重复也不阻塞编辑流程。
-      if (String(info.data.action || '') === 'modify') {
-        return origDoRequest.apply(this, arguments);
-      }
+      const isModify = String(info.data.action || '') === 'modify';
       try {
         const now = Date.now();
         const key = postSubmitKey(info.data);
         const prev = win.__ngaLastPostSubmit;
-        if (prev && prev.key === key) {
+        // 编辑已有帖子（action=modify）不做去重拦截，但仍挂超时看门狗；
+        // 新帖/回复在短时间内重复提交时才去重。
+        if (!isModify && prev && prev.key === key) {
           const age = now - (prev.at || 0);
           const stillPending = prev.status === 'pending' && age <= POST_DEDUPE_PENDING_MS;
           const alreadyOk = prev.status === 'ok' && age <= POST_DEDUPE_OK_MS;
@@ -1162,7 +1165,6 @@
             const msg = alreadyOk ? '已忽略重复提交，帖子此前已发送成功' : '提交仍在进行中，请稍候再试';
             log('拦截重复的发帖请求（' + (alreadyOk ? '上次已提交成功' : '上次仍在提交中') + '）');
             try { showToast(win, msg, 'info'); } catch (e) { /* ignore */ }
-            // 走站点自己的失败回调分支，确保按钮解锁、界面不卡在“提交中”
             try {
               req.f.call(win, { data: { __MESSAGE: [POST_GUARD_FLAG, msg] } });
             } catch (e) { /* ignore */ }
@@ -1170,19 +1172,30 @@
           }
         }
         const state = { key: key, at: now, status: 'pending' };
-        win.__ngaLastPostSubmit = state;
+        if (!isModify) win.__ngaLastPostSubmit = state;
         state.expireTimer = win.setTimeout(function () {
           try { if (state.status === 'pending') state.status = 'err'; } catch (e) { /* ignore */ }
         }, POST_DEDUPE_PENDING_MS + 500);
         const origF = req.f;
+        let finished = false;
         req.f = function (d) {
+          if (finished) return true;
+          finished = true;
           try {
             if (state.expireTimer) win.clearTimeout(state.expireTimer);
+            if (state.watchdogTimer) win.clearTimeout(state.watchdogTimer);
             state.at = Date.now();
             state.status = isPostSuccessResponse(d) ? 'ok' : 'err';
           } catch (e) { /* ignore */ }
           return origF.apply(this, arguments);
         };
+        // 提交长时间无响应时主动解锁按钮并提示可重试，避免带图片编辑时页面永久卡在“提交中”
+        state.watchdogTimer = win.setTimeout(function () {
+          if (finished) return;
+          try { if (req.b) { req.b.disabled = false; req.b.__submiting = false; } } catch (e) { /* ignore */ }
+          try { showToast(win, '提交等待超时，已解锁可重试；带图片时请先确认附件已全部上传', 'warn'); } catch (e) { /* ignore */ }
+          try { req.f.call(win, { data: { __MESSAGE: ['POST ERROR 网络错误 可尝试再次提交'] } }); } catch (e) { /* ignore */ }
+        }, POST_SUBMIT_TIMEOUT_MS);
       } catch (e) { /* ignore */ }
       return origDoRequest.apply(this, arguments);
     };
