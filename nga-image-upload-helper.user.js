@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.15
+// @version      2.14.16
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.15';
+  const SCRIPT_VERSION = '2.14.16';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -1089,6 +1089,7 @@
   const POST_DEDUPE_PENDING_MS = 8000;
   const POST_DEDUPE_OK_MS = 10000;
   const POST_GUARD_FLAG = 'DUPLICATE_BLOCKED';
+  const POST_GUARD_TOAST = 'DUPLICATE_BLOCKED_TOAST';
 
   function getPostRequestInfo(req) {
     try {
@@ -1144,6 +1145,11 @@
       if (!info || !req || typeof req.f !== 'function') {
         return origDoRequest.apply(this, arguments);
       }
+      // 编辑已有帖子（action=modify）不做任何拦截：NGA 编辑提交可能在同一窗口连续发起相同参数的请求，
+      // 任何去重/吞掉回调都会让编辑页停在“提交中”或空白页，宁可允许重复也不阻塞编辑流程。
+      if (String(info.data.action || '') === 'modify') {
+        return origDoRequest.apply(this, arguments);
+      }
       try {
         const now = Date.now();
         const key = postSubmitKey(info.data);
@@ -1153,22 +1159,25 @@
           const stillPending = prev.status === 'pending' && age <= POST_DEDUPE_PENDING_MS;
           const alreadyOk = prev.status === 'ok' && age <= POST_DEDUPE_OK_MS;
           if (stillPending || alreadyOk) {
+            const msg = alreadyOk ? '已忽略重复提交，帖子此前已发送成功' : '提交仍在进行中，请稍候再试';
             log('拦截重复的发帖请求（' + (alreadyOk ? '上次已提交成功' : '上次仍在提交中') + '）');
-            if (alreadyOk) {
-              try { showToast(win, '已忽略重复提交，帖子此前已发送成功', 'info'); } catch (e) { /* ignore */ }
-              // 走站点自己的失败回调分支，显示明确提示并解锁提交状态，避免界面卡在“提交中”
-              try {
-                req.f.call(win, { data: { __MESSAGE: [POST_GUARD_FLAG, '已忽略重复提交，帖子此前已发送成功'] } });
-              } catch (e) { /* ignore */ }
-            }
+            try { showToast(win, msg, 'info'); } catch (e) { /* ignore */ }
+            // 走站点自己的失败回调分支，确保按钮解锁、界面不卡在“提交中”
+            try {
+              req.f.call(win, { data: { __MESSAGE: [POST_GUARD_FLAG, msg] } });
+            } catch (e) { /* ignore */ }
             return undefined;
           }
         }
         const state = { key: key, at: now, status: 'pending' };
         win.__ngaLastPostSubmit = state;
+        state.expireTimer = win.setTimeout(function () {
+          try { if (state.status === 'pending') state.status = 'err'; } catch (e) { /* ignore */ }
+        }, POST_DEDUPE_PENDING_MS + 500);
         const origF = req.f;
         req.f = function (d) {
           try {
+            if (state.expireTimer) win.clearTimeout(state.expireTimer);
             state.at = Date.now();
             state.status = isPostSuccessResponse(d) ? 'ok' : 'err';
           } catch (e) { /* ignore */ }
