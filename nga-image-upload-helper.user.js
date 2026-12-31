@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.15.0
+// @version      2.15.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.15.0';
+  const SCRIPT_VERSION = '2.15.1';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -1023,6 +1023,9 @@
   // 删除附件成功后站点会 alert('操作成功 图片缓存将在数分钟内删除')，这里一并静默
   const DELETE_OK_ALERT_RE = /图片缓存.*删除|操作成功\s*图片缓存/;
   const DELETE_RELATED_ALERT_RE = /删除|附件|操作成功|图片缓存/;
+  // 服务端图片处理报错（如动图 WebP 触发 GD 的 gd-webp cannot allocate temporary buffer）：
+  // 站点上传回调会 alert 这类报错并阻塞页面，脚本自己的恢复流程会给出更准确的提示或自动重试，这里直接吞掉
+  const SERVER_IMG_ALERT_RE = /gd-webp|cannot allocate temporary buffer|服务器错误[，,]?\s*请报告管理员/;
 
   function isDialogBypassActive(win) {
     try {
@@ -1048,12 +1051,14 @@
         ' var ATTR = "' + CONFIRM_BYPASS_ATTR + '";' +
         ' var OK_RE = ' + DELETE_OK_ALERT_RE.toString() + ';' +
         ' var DEL_RE = ' + DELETE_RELATED_ALERT_RE.toString() + ';' +
+        ' var SVR_RE = ' + SERVER_IMG_ALERT_RE.toString() + ';' +
         ' var active = function(){ try { var v = document.documentElement && document.documentElement.getAttribute(ATTR);' +
         '  return !!(v && (v === "1" || Number(v) > Date.now())); } catch (e) { return false; } };' +
         ' var oc = window.confirm;' +
         ' window.confirm = function(msg){ if (active()) return true; return oc ? oc.call(window, msg) : true; };' +
         ' var oa = window.alert;' +
         ' window.alert = function(msg){ try { var s = String(msg);' +
+        '  if (SVR_RE.test(s)) { return; }' +
         '  if (OK_RE.test(s) || (active() && DEL_RE.test(s))) {' +
         '   try { if (typeof window.__ngaAutoToastBridge === "function") window.__ngaAutoToastBridge(s, OK_RE.test(s) ? "success" : "error"); } catch (e2) {}' +
         '   return;' +
@@ -1074,6 +1079,10 @@
         win.alert = function (msg) {
           try {
             const s = String(msg);
+            if (SERVER_IMG_ALERT_RE.test(s)) {
+              log('已拦截站点原生报错弹窗：' + s);
+              return undefined;
+            }
             if (DELETE_OK_ALERT_RE.test(s)) {
               showToast(win, s, 'success');
               return undefined;
@@ -2785,7 +2794,9 @@
   async function convertRowToGif(row, win, srcFile) {
     try {
       if (!srcFile || typeof srcFile.arrayBuffer !== 'function') throw new Error('NO_FILE_DATA');
-      const ID = (win && win.ImageDecoder) || (typeof ImageDecoder !== 'undefined' ? ImageDecoder : null);
+      const ID = (win && win.ImageDecoder) ||
+        (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.ImageDecoder) ||
+        (typeof ImageDecoder !== 'undefined' ? ImageDecoder : null);
       if (!ID) throw new Error('NO_IMAGEDECODER');
       const buf = await srcFile.arrayBuffer();
       const r = await NGAGifConv.convertAnimatedWebpToGif(buf, { maxBytes: 7.6 * 1024 * 1024, ImageDecoder: ID });
@@ -3049,6 +3060,7 @@
       pf[fnName] = function () {
         try { enforceRows(win.document, readMode()); } catch (e) { /* ignore */ }
         const pendingRow = fnName === 'attachUpload' && pf.o_waitAttachList ? pf.o_waitAttachList.firstChild : null;
+        if (pendingRow) { try { probeRowWebp(pendingRow, win); } catch (e) { /* ignore */ } }
         // 动图 WebP 还在转 GIF：等转换结束再真正提交，避免先发一次注定失败的请求
         if (pendingRow && pendingRow.__ngaGifConvert && !pendingRow.__ngaGifConvertDone) {
           if (!pendingRow.__ngaGifWaitQueued) {
