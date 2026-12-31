@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.15.1
+// @version      2.15.2
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.15.1';
+  const SCRIPT_VERSION = '2.15.2';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -3061,6 +3061,20 @@
         try { enforceRows(win.document, readMode()); } catch (e) { /* ignore */ }
         const pendingRow = fnName === 'attachUpload' && pf.o_waitAttachList ? pf.o_waitAttachList.firstChild : null;
         if (pendingRow) { try { probeRowWebp(pendingRow, win); } catch (e) { /* ignore */ } }
+        // 文件头探测还没出结果（站点自动上传/手速很快时会撞上）：等几毫秒出结果再继续，
+        // 确认是动图 WebP 就转入下面的「等转换完成」分支，避免先发一次注定失败的请求
+        if (pendingRow && pendingRow.__ngaWebpProbe && !pendingRow.__ngaWebpProbeSettled) {
+          if (!pendingRow.__ngaGifProbeWaitQueued) {
+            pendingRow.__ngaGifProbeWaitQueued = true;
+            const selfP = this;
+            const argsP = arguments;
+            pendingRow.__ngaWebpProbe.then(function () {
+              pendingRow.__ngaGifProbeWaitQueued = false;
+              try { pf[fnName].apply(selfP, argsP); } catch (e) { /* ignore */ }
+            });
+          }
+          return;
+        }
         // 动图 WebP 还在转 GIF：等转换结束再真正提交，避免先发一次注定失败的请求
         if (pendingRow && pendingRow.__ngaGifConvert && !pendingRow.__ngaGifConvertDone) {
           if (!pendingRow.__ngaGifWaitQueued) {
