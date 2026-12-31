@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.18
+// @version      2.14.19
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.18';
+  const SCRIPT_VERSION = '2.14.19';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -61,6 +61,8 @@
   const UPLOAD_RETRY_MAX = 5;
   // 优先试 NGA 普通账号真实可用的模式（转webp 保持原尺寸/透明），最后才试原始不压缩
   const UPLOAD_RETRY_LADDER = [VALUE_WEBP, VALUE_AUTO, VALUE_PNGQUANT, VALUE_ORIGINAL];
+  // GIF 动图没有 pngquant 选项，且站点「转webp」对帧动画不处理，重试只用原生「自动压缩 / 不压缩」
+  const GIF_RETRY_LADDER = [VALUE_AUTO, VALUE_ORIGINAL];
   const AUTO_SIZE_LABEL = {
     [VALUE_ORIGINAL]: '不压缩(原图)',
     [VALUE_AUTO]: '自动压缩',
@@ -2238,8 +2240,19 @@
     } catch (e) { done(false); }
   }
 
+  // GIF 动图不能用 canvas 重编码（会把帧动画压成静态首帧），只能按原文件走站点原生模式重试
+  function isGifRow(row) {
+    try {
+      const f = row && row.__file;
+      const t = String((f && f.type) || '').toLowerCase();
+      const n = String((f && f.name) || '').toLowerCase();
+      return t === 'image/gif' || /\.gif($|[?#])/.test(n);
+    } catch (e) { return false; }
+  }
+
   function showFinalUploadFailure(win, row, retries, reasonText) {
     const compressed = parseInt(row.getAttribute('data-nga-upload-compress') || '0', 10) || 0;
+    const gif = isGifRow(row);
     const reasonPart = reasonText || '（可能是 NGA 服务器处理出错，如 gd-webp / 服务器错误）';
     let tail;
     if (retries > 0) {
@@ -2249,7 +2262,10 @@
     } else {
       tail = '未能自动压缩或切换上传模式';
     }
-    showToast(win, '这张图片上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。可改用「转webp」、把图片压到 1MB 以内或缩到 1280px 以内后重试。', 'error');
+    const advice = gif
+      ? 'GIF 动图不能自动压缩（会丢失帧动画），可把 GIF 压到 8MB 以内或降低帧数/尺寸后重试。'
+      : '可改用「转webp」、把图片压到 1MB 以内或缩到 1280px 以内后重试。';
+    showToast(win, '这张' + (gif ? '动图' : '图片') + '上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。' + advice, 'error');
     log('上传失败，' + tail + reasonPart + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
   }
 
@@ -2278,21 +2294,24 @@
       }
       try { if (pf.o_attachBtn) pf.o_attachBtn.disabled = null; } catch (e) { /* ignore */ }
 
+      const gifRow = isGifRow(row);
       const tried = new Set(String(row.getAttribute('data-nga-upload-tried') || '').split(',').filter(Boolean));
       if (!tried.size) {
         const cur = currentRowAutoSize(row);
         if (cur) tried.add(cur);
       }
       let nextMode = null;
-      for (let i = 0; i < UPLOAD_RETRY_LADDER.length; i += 1) {
-        const candidate = UPLOAD_RETRY_LADDER[i];
+      const ladder = gifRow ? GIF_RETRY_LADDER : UPLOAD_RETRY_LADDER;
+      for (let i = 0; i < ladder.length; i += 1) {
+        const candidate = ladder[i];
         if (!tried.has(candidate) && rowHasAutoSizeValue(row, candidate)) { nextMode = candidate; break; }
       }
 
       // 第 1 次重试不改图片，只换站点原生上传模式（原文件 multipart）；
-      // 后续重试才用 canvas 逐级重编码成 File，优先绕开 GD 内存错误
+      // 后续重试才用 canvas 逐级重编码成 File，优先绕开 GD 内存错误；
+      // GIF 动图不能用 canvas 重编码（会丢帧变静态图），始终按原文件重试
       const stage = parseInt(row.getAttribute('data-nga-upload-compress') || '0', 10) || 0;
-      const wantCompress = retries >= 1;
+      const wantCompress = retries >= 1 && !gifRow;
       const step = wantCompress && stage < UPLOAD_COMPRESS_STAGES.length ? UPLOAD_COMPRESS_STAGES[stage] : null;
 
       const finishRetry = function (compressed, info) {
@@ -2304,7 +2323,8 @@
             setRowAutoSize(row, nextMode);
             try { row.setAttribute(UPLOAD_FALLBACK_ATTR, nextMode); } catch (e) { /* ignore */ }
             modeNote = '改用「' + (AUTO_SIZE_LABEL[nextMode] || nextMode) + '」';
-          } else if (compressed) {
+          } else if (compressed || gifRow) {
+            // 动图没有可用的 canvas 压缩阶段：没有别的原生模式可切时按当前模式原样重试
             const cur = currentRowAutoSize(row) || VALUE_AUTO;
             try { row.setAttribute(UPLOAD_FALLBACK_ATTR, cur); } catch (e) { /* ignore */ }
           } else {
