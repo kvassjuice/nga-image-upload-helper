@@ -40,6 +40,7 @@
   - 后续重试才用 canvas 重新编码并逐级缩小到 **2048px → 1600px → 1280px → 1024px**，生成新的 `File` 对象（带 `.jpg`/`.png` 扩展名）走普通文件上传通道，不再使用兼容性差的 `attachment_base64_file1`；toast 会写明服务端报错与本次输出的尺寸/格式/体积与模式
   - 按实际像素判断是否含透明：**不透明的 PNG（如截图、AI 插画常见的 RGB PNG）也转成 JPEG**（体积通常从 4MB+ 降到 0.6MB 左右，避开服务端 PNG→webp 的 GD 内存错误）
   - **GIF 动图特殊处理**：动图不能走 canvas 重编码（会把帧动画压成静态首帧），也不切「转webp」（站点对帧动画不做 webp 转换），重试只在站点原生「自动压缩 / 不压缩」模式间切换；没有可切模式时按当前模式原样重试，不再因为“无法压缩”提前判失败
+  - **伪装成 `.gif` 的 WebP 动图**：读文件头 12 字节识别 `RIFF....WEBP`（扩展名写错的常见情况）；NGA 的 PHP GD 解不了动图 WebP（报 `gd-webp cannot allocate temporary buffer`），失败后直接提示「先转成真正的 GIF」并跳过无意义的重试
   - 真正含透明像素的 PNG/WebP 保持 PNG；前三级一律输出 PNG，最后一级才合成白底 JPEG 作为兜底
 ④ 全部失败后保留在待上传列表，给出报错摘要并建议改用「转webp」、压到 1MB 内或缩到 1280px 内（GIF 动图则提示压到 8MB 以内或降低帧数/尺寸）；⑤ `add1Attach` 收到非法 url（旧数据重放/字段缺失）时按失败处理，不再产生假“已上传”行；⑥ 包装站点 `add1Attach` 时完整复制站点挂载的 `.sub` / `.getDispThumb` 静态方法，避免服务端已返回成功数据、站点内部却因 `this.add1Attach.getDispThumb is not a function` 抛错而被误判为上传失败；异常会带原因转交恢复流程。
 - **稳定性与性能小修**：面板/角标仅在文本变化时更新，避免 MutationObserver 被自身 DOM 写入反复触发；附件行识别在 DOM 结构微调时回退到 `#uploadedattach` 直接子节点；`fetch` 不可用时快速给出失败提示；轮询兜底扫描在完成后停止

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.19
+// @version      2.14.20
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.19';
+  const SCRIPT_VERSION = '2.14.20';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -2250,6 +2250,33 @@
     } catch (e) { return false; }
   }
 
+  // 有些 .gif 其实是 WebP 动图（网页/图站另存、扩展名写错）：NGA 服务端 PHP GD 解不了动图 WebP，
+  // 直接报 gd-webp cannot allocate temporary buffer，换任何 auto_size 模式重试都一样。
+  // 这里读文件头 12 字节识别 RIFF....WEBP，提前标记，失败后不再做无意义的重试。
+  function probeRealWebp(row) {
+    try {
+      if (!row || row.getAttribute('data-nga-real-webp') !== null) return;
+      row.setAttribute('data-nga-real-webp', '');
+      const f = row.__file;
+      const name = String((f && f.name) || '').toLowerCase();
+      const type = String((f && f.type) || '').toLowerCase();
+      if (!/\.gif($|[?#])/.test(name) && type !== 'image/gif') return;
+      if (!f || typeof f.slice !== 'function') return;
+      f.slice(0, 12).arrayBuffer().then(function (buf) {
+        try {
+          const b = new Uint8Array(buf);
+          const tag = function (o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]); };
+          if (b.length >= 12 && tag(0) === 'RIFF' && tag(8) === 'WEBP') row.setAttribute('data-nga-real-webp', '1');
+        } catch (e) { /* ignore */ }
+      }).catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  function showDisguisedWebpFailure(win, row, reasonText) {
+    showToast(win, '这个 .gif 其实是 WebP 动图（扩展名和内容不符），NGA 服务器解不了动图 WebP' + reasonText + '，换压缩模式重试也没用。请先把它转成真正的 GIF 再上传。', 'error');
+    log('上传失败：文件扩展名为 gif 但内容是 WebP（动图 WebP 服务端不支持），跳过重试');
+  }
+
   function showFinalUploadFailure(win, row, retries, reasonText) {
     const compressed = parseInt(row.getAttribute('data-nga-upload-compress') || '0', 10) || 0;
     const gif = isGifRow(row);
@@ -2295,6 +2322,11 @@
       try { if (pf.o_attachBtn) pf.o_attachBtn.disabled = null; } catch (e) { /* ignore */ }
 
       const gifRow = isGifRow(row);
+      probeRealWebp(row);
+      if (gifRow && row.getAttribute('data-nga-real-webp') === '1') {
+        showDisguisedWebpFailure(win, row, reasonText);
+        return false;
+      }
       const tried = new Set(String(row.getAttribute('data-nga-upload-tried') || '').split(',').filter(Boolean));
       if (!tried.size) {
         const cur = currentRowAutoSize(row);
@@ -2380,6 +2412,7 @@
   // 监听一次上传：XHR 结束 / 超时后，若待上传行仍卡在表单里（没被 add1Attach 移入已上传列表），判定失败并恢复
   function startUploadWatch(win, pf, row) {
     if (!row) return;
+    probeRealWebp(row);
     const startedAt = Date.now();
     let sawActive = false;
     function schedule() { win.setTimeout(tick, 250); }
