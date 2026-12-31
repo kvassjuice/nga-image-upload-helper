@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.14.20
+// @version      2.15.0
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.14.20';
+  const SCRIPT_VERSION = '2.15.0';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -209,7 +209,7 @@
       // 上传失败自动重试的行已切到「自动压缩」，不要被 enforceRows 改回偏好模式
       try {
         for (let fi = 0; fi < list.length; fi++) {
-          if (list[fi].closest && list[fi].closest('[' + UPLOAD_FALLBACK_ATTR + ']')) return;
+          if (list[fi].closest && list[fi].closest('[' + UPLOAD_FALLBACK_ATTR + '], [data-nga-converted-gif]')) return;
         }
       } catch (e) { /* ignore */ }
       if (mode === MODE_ORIGINAL) {
@@ -2250,31 +2250,567 @@
     } catch (e) { return false; }
   }
 
-  // 有些 .gif 其实是 WebP 动图（网页/图站另存、扩展名写错）：NGA 服务端 PHP GD 解不了动图 WebP，
-  // 直接报 gd-webp cannot allocate temporary buffer，换任何 auto_size 模式重试都一样。
-  // 这里读文件头 12 字节识别 RIFF....WEBP，提前标记，失败后不再做无意义的重试。
-  function probeRealWebp(row) {
+  // ---------- 动图 WebP 自动转 GIF ----------
+  // NGA 服务端 PHP GD 解不了动图 WebP（imagecreatefromwebp 直接 fatal: "gd-webp cannot allocate temporary buffer"），
+  // 所以选图后就在浏览器里用 WebCodecs ImageDecoder 解帧、自带调色板+LZW 编码成标准 GIF 再交给站点 GIF 通道上传。
+  const NGAGifConv = (function () {
+
+    function parseWebpMeta(buf) {
+      try {
+        var b = new Uint8Array(buf);
+        if (b.length < 30) return null;
+        if (!(b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46)) return null; // RIFF
+        if (!(b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50)) return null; // WEBP
+        var animated = false, hasAlpha = false, w = 0, h = 0, loop = 0;
+        var durations = [];
+        var i = 12;
+        while (i + 8 <= b.length) {
+          var id = String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+          var size = (b[i + 4] | (b[i + 5] << 8) | (b[i + 6] << 16) | (b[i + 7] << 24)) >>> 0;
+          var d = i + 8;
+          if (id === 'VP8X' && d + 10 <= b.length) {
+            var flags = b[d];
+            hasAlpha = !!(flags & 0x10);
+            animated = !!(flags & 0x02);
+            w = 1 + (b[d + 4] | (b[d + 5] << 8) | (b[d + 6] << 16));
+            h = 1 + (b[d + 7] | (b[d + 8] << 8) | (b[d + 9] << 16));
+          } else if (id === 'ANIM' && d + 6 <= b.length) {
+            loop = b[d + 4] | (b[d + 5] << 8);
+          } else if (id === 'ANMF' && d + 15 <= b.length) {
+            durations.push(b[d + 12] | (b[d + 13] << 8) | (b[d + 14] << 16));
+          }
+          i = d + size + (size & 1);
+        }
+        if (!w || !h) return null;
+        return { animated: animated, hasAlpha: hasAlpha, width: w, height: h, loop: loop, durations: durations };
+      } catch (e) { return null; }
+    }
+
+    // ---------- byte writer ----------
+    function ByteWriter(cap) {
+      this.buf = new Uint8Array(cap || (1 << 20));
+      this.len = 0;
+    }
+    ByteWriter.prototype.ensure = function (n) {
+      if (this.len + n <= this.buf.length) return;
+      var cap = this.buf.length;
+      while (cap < this.len + n) cap *= 2;
+      var nb = new Uint8Array(cap);
+      nb.set(this.buf.subarray(0, this.len));
+      this.buf = nb;
+    };
+    ByteWriter.prototype.byte = function (v) {
+      this.ensure(1);
+      this.buf[this.len++] = v & 255;
+    };
+    ByteWriter.prototype.bytes = function (arr) {
+      this.ensure(arr.length);
+      this.buf.set(arr, this.len);
+      this.len += arr.length;
+    };
+    ByteWriter.prototype.str = function (s) {
+      this.ensure(s.length);
+      for (var i = 0; i < s.length; i++) this.buf[this.len++] = s.charCodeAt(i) & 255;
+    };
+    ByteWriter.prototype.u16 = function (v) {
+      this.ensure(2);
+      this.buf[this.len++] = v & 255;
+      this.buf[this.len++] = (v >> 8) & 255;
+    };
+    ByteWriter.prototype.result = function () {
+      return this.buf.subarray(0, this.len);
+    };
+
+    // ---------- LZW ----------
+    var LZW_KEYS = new Int32Array(8192);
+    var LZW_VALS = new Int32Array(8192);
+
+    function LzwBlockWriter(w) {
+      this.w = w;
+      this.block = new Uint8Array(255);
+      this.blockLen = 0;
+      this.cur = 0;
+      this.curBits = 0;
+    }
+    LzwBlockWriter.prototype.pushByte = function (b) {
+      if (this.blockLen === 255) {
+        this.w.byte(255);
+        this.w.bytes(this.block);
+        this.blockLen = 0;
+      }
+      this.block[this.blockLen++] = b;
+    };
+    LzwBlockWriter.prototype.code = function (code, size) {
+      this.cur |= (code << this.curBits);
+      this.curBits += size;
+      while (this.curBits >= 8) {
+        this.pushByte(this.cur & 255);
+        this.cur >>>= 8;
+        this.curBits -= 8;
+      }
+    };
+    LzwBlockWriter.prototype.flush = function () {
+      if (this.curBits > 0) {
+        this.pushByte(this.cur & 255);
+        this.cur = 0;
+        this.curBits = 0;
+      }
+      if (this.blockLen > 0) {
+        this.w.byte(this.blockLen);
+        this.w.bytes(this.block.subarray(0, this.blockLen));
+        this.blockLen = 0;
+      }
+      this.w.byte(0);
+    };
+
+    function lzwEncode(indices, minCodeSize, w) {
+      var clear = 1 << minCodeSize;
+      var eoi = clear + 1;
+      var codeSize = minCodeSize + 1;
+      var next = eoi + 1;
+      var keys = LZW_KEYS;
+      var vals = LZW_VALS;
+      keys.fill(-1);
+      var bw = new LzwBlockWriter(w);
+      bw.code(clear, codeSize);
+      var prefix = indices[0];
+      for (var i = 1; i < indices.length; i++) {
+        var c = indices[i];
+        var key = (prefix << 8) | c;
+        var h = ((key * 2654435761) >>> 19) & 8191;
+        var found = -1;
+        while (keys[h] !== -1) {
+          if (keys[h] === key) { found = vals[h]; break; }
+          h = (h + 1) & 8191;
+        }
+        if (found !== -1) { prefix = found; continue; }
+        bw.code(prefix, codeSize);
+        // 码表宽度要在“发出当前码之后、加入新码之前”升级（与解码端同步），提前升级会差一个码
+        if (codeSize < 12 && next === (1 << codeSize)) codeSize++;
+        if (next < 4096) {
+          keys[h] = key;
+          vals[h] = next++;
+        } else {
+          bw.code(clear, codeSize);
+          keys.fill(-1);
+          codeSize = minCodeSize + 1;
+          next = eoi + 1;
+        }
+        prefix = c;
+      }
+      bw.code(prefix, codeSize);
+      bw.code(eoi, codeSize);
+      bw.flush();
+    }
+
+    // ---------- median-cut quantizer ----------
+    var Q_hist = new Int32Array(32768);
+    var Q_rs = new Int32Array(32768);
+    var Q_gs = new Int32Array(32768);
+    var Q_bs = new Int32Array(32768);
+    var Q_order = new Int32Array(32768);
+    var Q_ur = new Float64Array(32768);
+    var Q_ug = new Float64Array(32768);
+    var Q_ub = new Float64Array(32768);
+    var Q_un = new Float64Array(32768);
+
+    // rgbList: array-like of packed 0xRRGGBB; returns palette (Uint8Array 768, 256 colors padded)
+    function buildPalette(rgbList, maxColors) {
+      var hist = Q_hist, rs = Q_rs, gs = Q_gs, bs = Q_bs;
+      hist.fill(0); rs.fill(0); gs.fill(0); bs.fill(0);
+      var i, c, r, g, b, bin, n = rgbList.length;
+      for (i = 0; i < n; i++) {
+        c = rgbList[i];
+        r = (c >> 16) & 255; g = (c >> 8) & 255; b = c & 255;
+        bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        hist[bin]++;
+        rs[bin] += r; gs[bin] += g; bs[bin] += b;
+      }
+      var ur = Q_ur, ug = Q_ug, ub = Q_ub, un = Q_un, order = Q_order;
+      var m = 0;
+      for (bin = 0; bin < 32768; bin++) {
+        var cnt = hist[bin];
+        if (!cnt) continue;
+        ur[m] = rs[bin] / cnt; ug[m] = gs[bin] / cnt; ub[m] = bs[bin] / cnt; un[m] = cnt;
+        order[m] = m;
+        m++;
+      }
+      var pal = new Uint8Array(768);
+      if (m === 0) return { pal: pal, count: 0 };
+      var boxes = [{ s: 0, e: m, rmin: 0, rmax: 0, gmin: 0, gmax: 0, bmin: 0, bmax: 0, total: 0 }];
+      function stats(box) {
+        var rmin = 255, rmax = 0, gmin = 255, gmax = 0, bmin = 255, bmax = 0, tot = 0;
+        for (var k = box.s; k < box.e; k++) {
+          var idx = order[k];
+          var rr = ur[idx], gg = ug[idx], bb = ub[idx];
+          if (rr < rmin) rmin = rr; if (rr > rmax) rmax = rr;
+          if (gg < gmin) gmin = gg; if (gg > gmax) gmax = gg;
+          if (bb < bmin) bmin = bb; if (bb > bmax) bmax = bb;
+          tot += un[idx];
+        }
+        box.rmin = rmin; box.rmax = rmax; box.gmin = gmin; box.gmax = gmax; box.bmin = bmin; box.bmax = bmax; box.total = tot;
+        return box;
+      }
+      stats(boxes[0]);
+      while (boxes.length < maxColors) {
+        var best = -1, bestScore = 0;
+        for (i = 0; i < boxes.length; i++) {
+          var bx = boxes[i];
+          if (bx.e - bx.s < 2) continue;
+          var dr = bx.rmax - bx.rmin, dg = bx.gmax - bx.gmin, db = bx.bmax - bx.bmin;
+          var range = Math.max(dr, dg, db);
+          if (range <= 0) continue;
+          var score = range * Math.sqrt(bx.total + 1);
+          if (score > bestScore) { bestScore = score; best = i; }
+        }
+        if (best < 0) break;
+        var box = boxes[best];
+        var dR = box.rmax - box.rmin, dG = box.gmax - box.gmin, dB = box.bmax - box.bmin;
+        var chan = (dR >= dG && dR >= dB) ? ur : (dG >= dB ? ug : ub);
+        // sort subrange by chosen channel
+        var sub = [];
+        for (i = box.s; i < box.e; i++) sub.push(order[i]);
+        sub.sort(function (a, b2) { return chan[a] - chan[b2]; });
+        for (i = 0; i < sub.length; i++) order[box.s + i] = sub[i];
+        // split by cumulative count
+        var half = box.total / 2, acc = 0, split = box.s + 1;
+        for (i = box.s; i < box.e - 1; i++) {
+          acc += un[order[i]];
+          if (acc >= half) { split = i + 1; break; }
+          split = i + 2;
+        }
+        if (split <= box.s) split = box.s + 1;
+        if (split >= box.e) split = box.e - 1;
+        var b1 = { s: box.s, e: split }, b2 = { s: split, e: box.e };
+        stats(b1); stats(b2);
+        boxes[best] = b1;
+        boxes.push(b2);
+      }
+      for (i = 0; i < boxes.length; i++) {
+        var bb2 = boxes[i];
+        var sr = 0, sg = 0, sb = 0, sn = 0;
+        for (var k = bb2.s; k < bb2.e; k++) {
+          var id2 = order[k], wgt = un[id2];
+          sr += ur[id2] * wgt; sg += ug[id2] * wgt; sb += ub[id2] * wgt; sn += wgt;
+        }
+        if (!sn) sn = 1;
+        pal[i * 3] = Math.max(0, Math.min(255, Math.round(sr / sn)));
+        pal[i * 3 + 1] = Math.max(0, Math.min(255, Math.round(sg / sn)));
+        pal[i * 3 + 2] = Math.max(0, Math.min(255, Math.round(sb / sn)));
+      }
+      return { pal: pal, count: boxes.length };
+    }
+
+    // nearest-palette lookup with 15-bit LUT cache
+    var LUT = new Uint8Array(32768);
+    function mapColor(lut, pal, palCount, r, g, b) {
+      var bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      var v = lut[bin];
+      if (v !== 255) return v;
+      var cr = (r & 0xF8) | 4, cg = (g & 0xF8) | 4, cb = (b & 0xF8) | 4;
+      var best = 0, bestD = 0x7fffffff;
+      for (var i = 0; i < palCount; i++) {
+        var dr = pal[i * 3] - cr, dg = pal[i * 3 + 1] - cg, db = pal[i * 3 + 2] - cb;
+        var d = dr * dr + dg * dg + db * db;
+        if (d < bestD) { bestD = d; best = i; if (d === 0) break; }
+      }
+      lut[bin] = best;
+      return best;
+    }
+
+    // ---------- GIF frame writing ----------
+    function writeFrame(w, x, y, fw, fh, indices, pal, delayCs, disposal, transparent) {
+      w.byte(0x21); w.byte(0xF9); w.byte(0x04);
+      w.byte(((disposal & 7) << 2) | (transparent ? 1 : 0));
+      w.u16(delayCs);
+      w.byte(transparent ? 255 : 0);
+      w.byte(0);
+      w.byte(0x2C);
+      w.u16(x); w.u16(y); w.u16(fw); w.u16(fh);
+      w.byte(0x80 | 7); // local color table, 256 entries
+      w.bytes(pal);
+      w.byte(8);
+      lzwEncode(indices, 8, w);
+    }
+
+    // ---------- main ----------
+    async function encodePass(buf, meta, scale, opts) {
+      var dec = new opts.ImageDecoder({ data: buf, type: 'image/webp' });
+      await dec.tracks.ready;
+      var track = dec.tracks.selectedTrack;
+      var n = track.frameCount;
+      if (!n || n < 2) throw new Error('NOT_ANIMATED');
+      if (n > opts.maxFrames) throw new Error('TOO_MANY_FRAMES');
+
+      var W = Math.max(1, Math.round(meta.width * scale));
+      var H = Math.max(1, Math.round(meta.height * scale));
+      if (W * H > opts.maxPixels) throw new Error('TOO_LARGE');
+
+      var canvas = document.createElement('canvas');
+      canvas.width = W; canvas.height = H;
+      var ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      var w = new ByteWriter(1 << 20);
+      w.str('GIF89a');
+      w.u16(W); w.u16(H);
+      w.byte(0x70); // no global color table
+      w.byte(0); w.byte(0);
+      // NETSCAPE loop
+      w.byte(0x21); w.byte(0xFF); w.byte(0x0B);
+      w.str('NETSCAPE2.0');
+      w.byte(0x03); w.byte(0x01); w.u16(meta.loop || 0); w.byte(0);
+
+      var shown = null;       // 上一次真正写进画面的源颜色（用于差分，避免误差累积漂移）
+      var alphaMode = false;
+      var rgbList = new Uint32Array(W * H);
+      var idxBuf = new Uint8Array(W * H);
+      var totalMs = 0;
+
+      for (var fi = 0; fi < n; fi++) {
+        var res = await dec.decode({ frameIndex: fi });
+        var frame = res.image;
+        ctx.clearRect(0, 0, W, H);
+        ctx.drawImage(frame, 0, 0, W, H);
+        var durUs = frame.duration || 0;
+        frame.close();
+        var ms = meta.durations[fi] || Math.round(durUs / 1000) || 100;
+        totalMs += ms;
+        var cs = Math.max(2, Math.round(ms / 10));
+        if (cs > 65535) cs = 65535;
+
+        var imgData = ctx.getImageData(0, 0, W, H);
+        var rgba = new Uint32Array(imgData.data.buffer);
+        var data = imgData.data;
+
+        // alpha detection (any pixel alpha < 128)
+        if (!alphaMode) {
+          for (var p = 0; p < rgba.length; p++) {
+            if ((rgba[p] >>> 24) < 128) { alphaMode = true; break; }
+          }
+        }
+
+        if (alphaMode) {
+          // full frame, transparent where alpha<128, disposal 2
+          var cnt = 0;
+          for (p = 0; p < rgba.length; p++) {
+            if ((rgba[p] >>> 24) < 128) continue;
+            var v = rgba[p];
+            rgbList[cnt++] = ((v & 255) << 16) | (v & 0xFF00) | ((v >>> 16) & 255); // ABGR -> RGB
+          }
+          var q = buildPalette(rgbList.subarray(0, cnt), 255);
+          LUT.fill(255);
+          var palCount = q.count;
+          var k = 0;
+          for (p = 0; p < rgba.length; p++) {
+            var px = rgba[p];
+            if ((px >>> 24) < 128) { idxBuf[p] = 255; continue; }
+            var rr = px & 255, gg = (px >> 8) & 255, bb = (px >> 16) & 255;
+            var bin = ((rr >> 3) << 10) | ((gg >> 3) << 5) | (bb >> 3);
+            var lv = LUT[bin];
+            if (lv === 255) lv = mapColor(LUT, q.pal, palCount, rr, gg, bb);
+            idxBuf[p] = lv;
+          }
+          writeFrame(w, 0, 0, W, H, idxBuf, q.pal, cs, 2, true);
+        } else if (fi === 0) {
+          var cnt0 = 0;
+          for (p = 0; p < rgba.length; p++) {
+            var v0 = rgba[p];
+            rgbList[cnt0++] = ((v0 & 255) << 16) | (v0 & 0xFF00) | ((v0 >>> 16) & 255);
+          }
+          var q0 = buildPalette(rgbList.subarray(0, cnt0), 255);
+          LUT.fill(255);
+          for (p = 0; p < rgba.length; p++) {
+            var p0 = rgba[p];
+            var r0 = p0 & 255, g0 = (p0 >> 8) & 255, b0 = (p0 >> 16) & 255;
+            var bin0 = ((r0 >> 3) << 10) | ((g0 >> 3) << 5) | (b0 >> 3);
+            var lv0 = LUT[bin0];
+            if (lv0 === 255) lv0 = mapColor(LUT, q0.pal, q0.count, r0, g0, b0);
+            idxBuf[p] = lv0;
+          }
+          writeFrame(w, 0, 0, W, H, idxBuf, q0.pal, cs, 1, false);
+          shown = new Uint32Array(rgba);
+        } else {
+          // delta frame: 只写变化的像素（带阈值，忽略 VP8 压缩噪声），未变像素用透明占位
+          var thr = opts.diffThreshold == null ? 8 : opts.diffThreshold;
+          var minX = W, minY = H, maxX = -1, maxY = -1;
+          var sh = shown;
+          for (var y = 0; y < H; y++) {
+            var rowOff = y * W;
+            for (var x = 0; x < W; x++) {
+              var idx = rowOff + x;
+              var a = rgba[idx], b = sh[idx];
+              if (a === b) continue;
+              var dr = (a & 255) - (b & 255); if (dr < 0) dr = -dr;
+              var dg = ((a >> 8) & 255) - ((b >> 8) & 255); if (dg < 0) dg = -dg;
+              var db = ((a >> 16) & 255) - ((b >> 16) & 255); if (db < 0) db = -db;
+              if (dr + dg + db <= thr) continue;
+              if (x < minX) minX = x; if (x > maxX) maxX = x;
+              if (y < minY) minY = y; if (y > maxY) maxY = y;
+            }
+          }
+          if (maxX < 0) {
+            // identical frame: 1x1 transparent frame to carry the delay
+            var zero = new Uint8Array(768);
+            var one = new Uint8Array([255]);
+            writeFrame(w, 0, 0, 1, 1, one, zero, cs, 1, true);
+          } else {
+            var bw = maxX - minX + 1, bh = maxY - minY + 1;
+            var cnt2 = 0;
+            for (y = minY; y <= maxY; y++) {
+              rowOff = y * W;
+              for (x = minX; x <= maxX; x++) {
+                idx = rowOff + x;
+                var a2 = rgba[idx], b2 = sh[idx];
+                if (a2 === b2) continue;
+                var dr2 = (a2 & 255) - (b2 & 255); if (dr2 < 0) dr2 = -dr2;
+                var dg2 = ((a2 >> 8) & 255) - ((b2 >> 8) & 255); if (dg2 < 0) dg2 = -dg2;
+                var db2 = ((a2 >> 16) & 255) - ((b2 >> 16) & 255); if (db2 < 0) db2 = -db2;
+                if (dr2 + dg2 + db2 <= thr) continue;
+                rgbList[cnt2++] = ((a2 & 255) << 16) | (a2 & 0xFF00) | ((a2 >>> 16) & 255);
+              }
+            }
+            var q2 = buildPalette(rgbList.subarray(0, cnt2), 255);
+            LUT.fill(255);
+            var out = new Uint8Array(bw * bh);
+            out.fill(255);
+            for (y = minY; y <= maxY; y++) {
+              rowOff = y * W;
+              for (x = minX; x <= maxX; x++) {
+                idx = rowOff + x;
+                var a3 = rgba[idx], b3 = sh[idx];
+                if (a3 === b3) continue;
+                var dr3 = (a3 & 255) - (b3 & 255); if (dr3 < 0) dr3 = -dr3;
+                var dg3 = ((a3 >> 8) & 255) - ((b3 >> 8) & 255); if (dg3 < 0) dg3 = -dg3;
+                var db3 = ((a3 >> 16) & 255) - ((b3 >> 16) & 255); if (db3 < 0) db3 = -db3;
+                if (dr3 + dg3 + db3 <= thr) continue;
+                var r3 = a3 & 255, g3 = (a3 >> 8) & 255, bl3 = (a3 >> 16) & 255;
+                var bin3 = ((r3 >> 3) << 10) | ((g3 >> 3) << 5) | (bl3 >> 3);
+                var lv3 = LUT[bin3];
+                if (lv3 === 255) lv3 = mapColor(LUT, q2.pal, q2.count, r3, g3, bl3);
+                out[(y - minY) * bw + (x - minX)] = lv3;
+                sh[idx] = a3;
+              }
+            }
+            writeFrame(w, minX, minY, bw, bh, out, q2.pal, cs, 1, true);
+          }
+        }
+      }
+      w.byte(0x3B); // trailer
+      try { dec.close(); } catch (e) { /* ignore */ }
+      return { bytes: w.result(), width: W, height: H, frames: n, durationMs: totalMs, scale: scale };
+    }
+
+    async function convertAnimatedWebpToGif(buf, opts) {
+      opts = opts || {};
+      var maxBytes = opts.maxBytes || (7.6 * 1024 * 1024);
+      var meta = parseWebpMeta(buf);
+      if (!meta || !meta.animated) throw new Error('NOT_ANIMATED_WEBP');
+      var ID = opts.ImageDecoder || (typeof ImageDecoder === 'function' ? ImageDecoder : null);
+      if (!ID) throw new Error('NO_IMAGEDECODER');
+      var o = {
+        maxFrames: opts.maxFrames || 400,
+        maxPixels: opts.maxPixels || 4 * 1024 * 1024,
+        diffThreshold: opts.diffThreshold,
+        ImageDecoder: ID
+      };
+      var scale = 1, result = null;
+      for (var attempt = 0; attempt < 4; attempt++) {
+        result = await encodePass(buf, meta, scale, o);
+        if (result.bytes.length <= maxBytes) break;
+        scale *= 0.8;
+      }
+      return result;
+    }
+    return { parseWebpMeta: parseWebpMeta, convertAnimatedWebpToGif: convertAnimatedWebpToGif };
+  })();
+
+  // 读文件头识别「动图 WebP」（RIFF/WEBP + VP8X 动画标记）；扩展名是 .gif 还是 .webp 都算
+  function probeRowWebp(row, win) {
     try {
-      if (!row || row.getAttribute('data-nga-real-webp') !== null) return;
-      row.setAttribute('data-nga-real-webp', '');
+      if (!row) return null;
+      if (row.__ngaWebpProbe) return row.__ngaWebpProbe;
+      if (row.getAttribute('data-nga-webp-probe') !== null) return null;
+      row.setAttribute('data-nga-webp-probe', '');
       const f = row.__file;
-      const name = String((f && f.name) || '').toLowerCase();
-      const type = String((f && f.type) || '').toLowerCase();
-      if (!/\.gif($|[?#])/.test(name) && type !== 'image/gif') return;
-      if (!f || typeof f.slice !== 'function') return;
-      f.slice(0, 12).arrayBuffer().then(function (buf) {
+      if (!f || typeof f.slice !== 'function') { row.__ngaWebpProbeSettled = true; return null; }
+      const p = f.slice(0, 30).arrayBuffer().then(function (buf) {
         try {
-          const b = new Uint8Array(buf);
-          const tag = function (o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]); };
-          if (b.length >= 12 && tag(0) === 'RIFF' && tag(8) === 'WEBP') row.setAttribute('data-nga-real-webp', '1');
+          const meta = NGAGifConv.parseWebpMeta(buf);
+          if (meta && meta.animated) {
+            row.setAttribute('data-nga-anim-webp', '1');
+            startRowGifConvert(row, win);
+          }
         } catch (e) { /* ignore */ }
-      }).catch(function () { /* ignore */ });
-    } catch (e) { /* ignore */ }
+        row.__ngaWebpProbeSettled = true;
+      }).catch(function () { row.__ngaWebpProbeSettled = true; });
+      row.__ngaWebpProbe = p;
+      return p;
+    } catch (e) { return null; }
   }
 
-  function showDisguisedWebpFailure(win, row, reasonText) {
-    showToast(win, '这个 .gif 其实是 WebP 动图（扩展名和内容不符），NGA 服务器解不了动图 WebP' + reasonText + '，换压缩模式重试也没用。请先把它转成真正的 GIF 再上传。', 'error');
-    log('上传失败：文件扩展名为 gif 但内容是 WebP（动图 WebP 服务端不支持），跳过重试');
+  // 选图后待上传行一出现就开始探测/转换，不必等点「上传附件」
+  function scanAnimWebpRows(doc, win) {
+    let list = null;
+    try { list = doc.getElementById('waituploadattach'); } catch (e) { list = null; }
+    if (!list) return;
+    const rows = list.children;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || !row.__file) continue;
+      if (row.getAttribute('data-nga-webp-probe') !== null) continue;
+      probeRowWebp(row, win);
+    }
+  }
+
+  // 多张动图排队串行转换，避免同时开多个解码器/画布
+  let gifConvertChain = Promise.resolve();
+
+  function startRowGifConvert(row, win) {
+    if (row.__ngaGifConvert) return row.__ngaGifConvert;
+    const srcFile = row.__file;
+    const p = gifConvertChain.then(function () {
+      return convertRowToGif(row, win, srcFile);
+    }).then(function (ok) {
+      row.__ngaGifConvertDone = true;
+      return ok;
+    }, function () {
+      row.__ngaGifConvertDone = true;
+      return false;
+    });
+    gifConvertChain = p.then(function () {}, function () {});
+    row.__ngaGifConvert = p;
+    return p;
+  }
+
+  async function convertRowToGif(row, win, srcFile) {
+    try {
+      if (!srcFile || typeof srcFile.arrayBuffer !== 'function') throw new Error('NO_FILE_DATA');
+      const ID = (win && win.ImageDecoder) || (typeof ImageDecoder !== 'undefined' ? ImageDecoder : null);
+      if (!ID) throw new Error('NO_IMAGEDECODER');
+      const buf = await srcFile.arrayBuffer();
+      const r = await NGAGifConv.convertAnimatedWebpToGif(buf, { maxBytes: 7.6 * 1024 * 1024, ImageDecoder: ID });
+      const base = String(srcFile.name || 'image').replace(/\.[^./\\]+$/, '');
+      const outFile = new File([r.bytes], base + '.gif', { type: 'image/gif', lastModified: Date.now() });
+      row.__file = outFile;
+      row.setAttribute('data-nga-converted-gif', '1');
+      try { setRowAutoSize(row, VALUE_AUTO); } catch (e) { /* ignore */ }
+      showToast(win, '检测到 WebP 动图（NGA 服务器不支持），已自动转成 GIF 再上传：' + r.width + '×' + r.height + '，' + r.frames + ' 帧，' + (r.bytes.length / 1048576).toFixed(1) + ' MB', 'info');
+      log('WebP 动图已转 GIF：' + base + '.gif ' + r.width + 'x' + r.height + ' ' + r.frames + ' 帧 ' + r.bytes.length + 'B');
+      return true;
+    } catch (e) {
+      try { row.setAttribute('data-nga-gif-convert-failed', String((e && e.message) || e)); } catch (e2) { /* ignore */ }
+      return false;
+    }
+  }
+
+  function showAnimWebpFailure(win, row, reasonText) {
+    const err = String(row.getAttribute('data-nga-gif-convert-failed') || '');
+    let why;
+    if (err === 'NO_IMAGEDECODER') why = '当前浏览器不支持自动转换（需要 Chrome / Edge 94 及以上）';
+    else if (err === 'TOO_MANY_FRAMES' || err === 'TOO_LARGE') why = '帧数或尺寸太大，自动转换开销过高';
+    else why = '自动转换失败' + (err ? '（' + err + '）' : '');
+    showToast(win, '这是 WebP 动图，NGA 服务器解不了' + reasonText + '；' + why + '。请手动转成 GIF 再上传。', 'error');
+    log('WebP 动图上传失败：' + why);
   }
 
   function showFinalUploadFailure(win, row, retries, reasonText) {
@@ -2302,6 +2838,13 @@
     try {
       if (!row || !row.isConnected) return false;
       if (!pf || !pf.o_attachForm || row.parentNode !== pf.o_attachForm) return false;
+      // 文件头探测还没回来（极少见）：等结果再决定，避免把动图 WebP 当普通文件白重试 5 次
+      if (row.getAttribute('data-nga-anim-webp') === null && row.__ngaWebpProbe && !row.__ngaWebpProbeSettled) {
+        row.__ngaWebpProbe.then(function () {
+          try { recoverFailedUpload(win, pf, row); } catch (e) { /* ignore */ }
+        });
+        return true;
+      }
       const retries = parseInt(row.getAttribute('data-nga-upload-retry') || '0', 10) || 0;
       const rawNote = String(win.__ngaUploadRaw || '').trim();
       const reason = String(win.__ngaUploadLastError || (rawNote ? ('服务器未返回有效附件数据（原始响应：' + rawNote + '）') : '服务器未返回有效附件数据（空响应/非预期页面）')).trim();
@@ -2322,10 +2865,25 @@
       try { if (pf.o_attachBtn) pf.o_attachBtn.disabled = null; } catch (e) { /* ignore */ }
 
       const gifRow = isGifRow(row);
-      probeRealWebp(row);
-      if (gifRow && row.getAttribute('data-nga-real-webp') === '1') {
-        showDisguisedWebpFailure(win, row, reasonText);
-        return false;
+      probeRowWebp(row, win);
+      if (row.getAttribute('data-nga-anim-webp') === '1' && row.getAttribute('data-nga-converted-gif') !== '1') {
+        // 动图 WebP：NGA 服务器解不了。等浏览器把它转成 GIF 后再重试（选图时已开始转，没开始就现在开始）
+        const conv = startRowGifConvert(row, win);
+        if (conv) {
+          conv.then(function (ok) {
+            try {
+              if (!row.isConnected) return;
+              if (ok) {
+                row.setAttribute('data-nga-upload-retry', String(retries + 1));
+                showToast(win, '检测到 WebP 动图（NGA 服务器不支持），已自动转成 GIF 并重试', 'warn');
+                win.setTimeout(function () { try { pf.attachUpload(); } catch (e) { /* ignore */ } }, 300);
+              } else {
+                showAnimWebpFailure(win, row, reasonText);
+              }
+            } catch (e) { /* ignore */ }
+          });
+          return true;
+        }
       }
       const tried = new Set(String(row.getAttribute('data-nga-upload-tried') || '').split(',').filter(Boolean));
       if (!tried.size) {
@@ -2412,7 +2970,7 @@
   // 监听一次上传：XHR 结束 / 超时后，若待上传行仍卡在表单里（没被 add1Attach 移入已上传列表），判定失败并恢复
   function startUploadWatch(win, pf, row) {
     if (!row) return;
-    probeRealWebp(row);
+    probeRowWebp(row, win);
     const startedAt = Date.now();
     let sawActive = false;
     function schedule() { win.setTimeout(tick, 250); }
@@ -2490,12 +3048,26 @@
       if (typeof orig !== 'function') return;
       pf[fnName] = function () {
         try { enforceRows(win.document, readMode()); } catch (e) { /* ignore */ }
+        const pendingRow = fnName === 'attachUpload' && pf.o_waitAttachList ? pf.o_waitAttachList.firstChild : null;
+        // 动图 WebP 还在转 GIF：等转换结束再真正提交，避免先发一次注定失败的请求
+        if (pendingRow && pendingRow.__ngaGifConvert && !pendingRow.__ngaGifConvertDone) {
+          if (!pendingRow.__ngaGifWaitQueued) {
+            pendingRow.__ngaGifWaitQueued = true;
+            showToast(win, '正在把 WebP 动图转成 GIF，完成后自动上传…', 'info');
+            const self = this;
+            const args = arguments;
+            pendingRow.__ngaGifConvert.then(function () {
+              pendingRow.__ngaGifWaitQueued = false;
+              try { pf[fnName].apply(self, args); } catch (e) { /* ignore */ }
+            });
+          }
+          return;
+        }
         // 清空上一次上传留下的全局响应数据：服务器处理失败（只返回报错、不写新数据）时，
         // NGA 的 onload 不会拿到旧附件数据，避免把上一张图当成本次上传成功（假“已上传”）。
         if (fnName === 'attachUpload') {
           try { win.script_muti_get_var_store = undefined; } catch (e) { /* ignore */ }
         }
-        const pendingRow = fnName === 'attachUpload' && pf.o_waitAttachList ? pf.o_waitAttachList.firstChild : null;
         const r = orig.apply(this, arguments);
         if (pendingRow) { try { startUploadWatch(win, pf, pendingRow); } catch (e) { /* ignore */ } }
         return r;
@@ -2779,6 +3351,7 @@
     setPanelVisible(win, doc, true);
     syncAttachmentSelection(win, doc);
     ensureGearOption(doc, readMode());
+    try { scanAnimWebpRows(doc, win); } catch (e) { /* ignore */ }
     enforceRows(doc, readMode());
   }
 
