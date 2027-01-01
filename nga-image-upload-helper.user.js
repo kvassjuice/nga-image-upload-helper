@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.16.1
+// @version      2.16.2
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.16.1';
+  const SCRIPT_VERSION = '2.16.2';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -214,7 +214,7 @@
       // 上传失败自动重试的行已切到「自动压缩」，不要被 enforceRows 改回偏好模式
       try {
         for (let fi = 0; fi < list.length; fi++) {
-          if (list[fi].closest && list[fi].closest('[' + UPLOAD_FALLBACK_ATTR + '], [data-nga-converted-gif]')) return;
+          if (list[fi].closest && list[fi].closest('[' + UPLOAD_FALLBACK_ATTR + '], [data-nga-converted-gif], [data-nga-converted-png]')) return;
         }
       } catch (e) { /* ignore */ }
       if (mode === MODE_ORIGINAL) {
@@ -2770,7 +2770,38 @@
     return { parseWebpMeta: parseWebpMeta, convertAnimatedWebpToGif: convertAnimatedWebpToGif };
   })();
 
-  // 读文件头识别「动图 WebP」（RIFF/WEBP + VP8X 动画标记）；扩展名是 .gif 还是 .webp 都算
+  // ---------- 静态 WebP 自动转 PNG ----------
+  // NGA 服务端 GD 同样解不了静态 WebP：普通/压缩模式直接 gd-webp fatal，恢复阶梯最后落到「自动压缩」
+  // 时会被站点转成 JPG（透明通道丢失、背景变白）。所以选图后就在浏览器里用 createImageBitmap + canvas
+  // 把静态 WebP 重编码成 PNG（无损、保留透明），再交给站点正常管线（pngquant / 原图 / 转webp 均可）。
+  const NGAWebpPngConv = (function () {
+    function convertStaticWebpToPng(buf) {
+      return new Promise(function (resolve, reject) {
+        if (typeof createImageBitmap !== 'function') { reject(new Error('NO_CREATEIMAGEBITMAP')); return; }
+        var blob = new Blob([buf], { type: 'image/webp' });
+        createImageBitmap(blob).then(function (bm) {
+          try {
+            var canvas = document.createElement('canvas');
+            canvas.width = bm.width; canvas.height = bm.height;
+            var ctx = canvas.getContext('2d');
+            ctx.drawImage(bm, 0, 0);
+            canvas.toBlob(function (out) {
+              try {
+                if (!out) { reject(new Error('CANVAS_TOBLOB_NULL')); return; }
+                if (out.type !== 'image/png') { reject(new Error('NOT_PNG:' + out.type)); return; }
+                if (out.arrayBuffer) {
+                  out.arrayBuffer().then(function (ab) { resolve({ bytes: new Uint8Array(ab), width: bm.width, height: bm.height }); }, function (e) { reject(e); });
+                } else { reject(new Error('NO_BLOB_ARRAYBUFFER')); }
+              } catch (e2) { reject(e2); }
+            }, 'image/png');
+          } catch (e3) { reject(e3); }
+        }, function (e) { reject(new Error('DECODE_FAILED:' + ((e && e.message) || e))); });
+      });
+    }
+    return { convertStaticWebpToPng: convertStaticWebpToPng };
+  })();
+
+  // 读文件头识别 WebP（RIFF/WEBP + VP8X）：动画标记走 GIF 转换，静态图走 PNG 转换；扩展名是 .gif 还是 .webp 都算
   function probeRowWebp(row, win) {
     try {
       if (!row) return null;
@@ -2785,6 +2816,10 @@
           if (meta && meta.animated) {
             row.setAttribute('data-nga-anim-webp', '1');
             startRowGifConvert(row, win);
+          } else if (meta) {
+            row.setAttribute('data-nga-static-webp', '1');
+            row.setAttribute('data-nga-webp-alpha', meta.hasAlpha ? '1' : '0');
+            startRowPngConvert(row, win);
           }
         } catch (e) { /* ignore */ }
         row.__ngaWebpProbeSettled = true;
@@ -2860,6 +2895,53 @@
       try { row.setAttribute('data-nga-gif-convert-failed', String((e && e.message) || e)); } catch (e2) { /* ignore */ }
       return false;
     }
+  }
+
+  // 静态 WebP 转 PNG：与 GIF 转换同样的排队/等待语义（转换完成前不真正提交）
+  function startRowPngConvert(row, win) {
+    if (row.__ngaWebpPngConvert) return row.__ngaWebpPngConvert;
+    const srcFile = row.__file;
+    const p = Promise.resolve().then(function () {
+      return convertRowToPng(row, win, srcFile);
+    }).then(function (ok) {
+      row.__ngaWebpPngConvertDone = true;
+      return ok;
+    }, function () {
+      row.__ngaWebpPngConvertDone = true;
+      return false;
+    });
+    row.__ngaWebpPngConvert = p;
+    return p;
+  }
+
+  async function convertRowToPng(row, win, srcFile) {
+    try {
+      if (!srcFile || typeof srcFile.arrayBuffer !== 'function') throw new Error('NO_FILE_DATA');
+      const buf = await srcFile.arrayBuffer();
+      const r = await NGAWebpPngConv.convertStaticWebpToPng(buf);
+      const base = String(srcFile.name || 'image').replace(/\.[^./\\]+$/, '');
+      const outFile = new File([r.bytes], base + '.png', { type: 'image/png', lastModified: Date.now() });
+      row.__file = outFile;
+      row.setAttribute('data-nga-converted-png', '1');
+      const hasAlpha = row.getAttribute('data-nga-webp-alpha') === '1';
+      // 带透明通道的图不能让站点「自动压缩」转成 JPG（透明丢失、背景变白），切到 pngquant；不透明图尊重用户偏好
+      if (hasAlpha) { try { setRowAutoSize(row, VALUE_PNGQUANT); } catch (e) { /* ignore */ } }
+      showToast(win, '检测到 WebP 静图（NGA 服务器解不了 WebP 源文件），已自动转成 PNG 再上传：' + r.width + '×' + r.height + (hasAlpha ? '，透明通道已保留' : ''), 'info');
+      log('WebP 静图已转 PNG：' + base + '.png ' + r.width + 'x' + r.height + ' ' + r.bytes.length + 'B alpha=' + (hasAlpha ? 1 : 0));
+      return true;
+    } catch (e) {
+      try { row.setAttribute('data-nga-webp-png-failed', String((e && e.message) || e)); } catch (e2) { /* ignore */ }
+      return false;
+    }
+  }
+
+  function showStaticWebpFailure(win, row, reasonText) {
+    const err = String(row.getAttribute('data-nga-webp-png-failed') || '');
+    let why;
+    if (err === 'NO_CREATEIMAGEBITMAP') why = '当前浏览器不支持自动转换（需要支持 createImageBitmap 的 Chrome / Edge / Firefox）';
+    else why = '自动转换失败' + (err ? '（' + err + '）' : '');
+    showToast(win, '这是 WebP 静图，NGA 服务器解不了 WebP 源文件' + reasonText + '；' + why + '。请手动转成 PNG 或 JPG 再上传。', 'error');
+    log('WebP 静图上传失败：' + why);
   }
 
   function showAnimWebpFailure(win, row, reasonText) {
@@ -2938,6 +3020,25 @@
                 win.setTimeout(function () { try { pf.attachUpload(); } catch (e) { /* ignore */ } }, 300);
               } else {
                 showAnimWebpFailure(win, row, reasonText);
+              }
+            } catch (e) { /* ignore */ }
+          });
+          return true;
+        }
+      }
+      if (row.getAttribute('data-nga-static-webp') === '1' && row.getAttribute('data-nga-converted-png') !== '1') {
+        // 静态 WebP：NGA 服务器同样解不了。等浏览器把它转成 PNG 后再重试（选图时已开始转，没开始就现在开始）
+        const conv = startRowPngConvert(row, win);
+        if (conv) {
+          conv.then(function (ok) {
+            try {
+              if (!row.isConnected) return;
+              if (ok) {
+                row.setAttribute('data-nga-upload-retry', String(retries + 1));
+                showToast(win, '检测到 WebP 静图（NGA 服务器不支持），已自动转成 PNG 并重试', 'warn');
+                win.setTimeout(function () { try { pf.attachUpload(); } catch (e) { /* ignore */ } }, 300);
+              } else {
+                showStaticWebpFailure(win, row, reasonText);
               }
             } catch (e) { /* ignore */ }
           });
@@ -3133,6 +3234,20 @@
             pendingRow.__ngaGifConvert.then(function () {
               pendingRow.__ngaGifWaitQueued = false;
               try { pf[fnName].apply(self, args); } catch (e) { /* ignore */ }
+            });
+          }
+          return;
+        }
+        // 静态 WebP 还在转 PNG：同样等转换结束再真正提交
+        if (pendingRow && pendingRow.__ngaWebpPngConvert && !pendingRow.__ngaWebpPngConvertDone) {
+          if (!pendingRow.__ngaPngWaitQueued) {
+            pendingRow.__ngaPngWaitQueued = true;
+            showToast(win, '正在把 WebP 静图转成 PNG，完成后自动上传…', 'info');
+            const selfP = this;
+            const argsP = arguments;
+            pendingRow.__ngaWebpPngConvert.then(function () {
+              pendingRow.__ngaPngWaitQueued = false;
+              try { pf[fnName].apply(selfP, argsP); } catch (e) { /* ignore */ }
             });
           }
           return;
