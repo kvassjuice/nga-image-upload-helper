@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.16.0
+// @version      2.16.1
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.16.0';
+  const SCRIPT_VERSION = '2.16.1';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -64,8 +64,9 @@
   // GIF 动图没有 pngquant 选项，且站点「转webp」对帧动画不处理，重试只用原生「自动压缩 / 不压缩」
   const GIF_RETRY_LADDER = [VALUE_AUTO, VALUE_ORIGINAL];
   // NGA 服务端按 GIF 体积区别对待（社区实测）：≤1MB 正常循环播放；1-3MB 变成点击才动的伪 GIF；
-  // 3MB 以上直接转成 mp4 视频；5MB 以上可能报文件过大。因此 WebP 动图转 GIF 时以 1MB 为软目标压缩。
-  const NGA_GIF_TARGET_BYTES = 1024 * 1024;
+  // 3MB 以上直接转成 mp4 视频；5MB 以上可能报文件过大。画质优先策略：分辨率永不缩小，
+  // 转换结果 ≤2.8MB（视频阈值留余量）就原样上传；超过才抽帧，抽帧仍超阈值则保留全部帧数交由 NGA 转视频。
+  const NGA_GIF_TARGET_BYTES = 2.8 * 1024 * 1024;
   const NGA_GIF_HARD_MAX_BYTES = 7.6 * 1024 * 1024;
   const AUTO_SIZE_LABEL = {
     [VALUE_ORIGINAL]: '不压缩(原图)',
@@ -2266,9 +2267,9 @@
   // ---------- 动图 WebP 自动转 GIF ----------
   // NGA 服务端 PHP GD 解不了动图 WebP（imagecreatefromwebp 直接 fatal: "gd-webp cannot allocate temporary buffer"），
   // 所以选图后就在浏览器里用 WebCodecs ImageDecoder 解帧、自带调色板+LZW 编码成标准 GIF 再交给站点 GIF 通道上传。
-  // 注意体积：NGA 会把 3MB 以上的 GIF 自动转成 mp4 视频（1-3MB 变点击播放的伪 GIF），所以转换以
-  // targetBytes（默认 1MB）为软目标：先按比例缩尺寸，仍超标则隔帧抽取（合并被跳过帧的时长），
-  // 硬上限仍是 maxBytes（默认 7.6MB，附件上传限制），达不到软目标时取最小结果并提示。
+  // 体积策略（不缩分辨率）：NGA 会把 3MB 以上的 GIF 自动转成 mp4 视频（1-3MB 变点击播放的伪 GIF）。
+  // 转换永远按原始分辨率编码；结果超过 targetBytes（默认 2.8MB，视频阈值留余量）才隔帧抽取
+  // （合并被跳过帧的时长，动画时长不变）；抽帧到上限仍超标则保留全部帧数原样上传，交由 NGA 转视频。
   const NGAGifConv = (function () {
 
     function parseWebpMeta(buf) {
@@ -2726,7 +2727,9 @@
 
     async function convertAnimatedWebpToGif(buf, opts) {
       opts = opts || {};
-      var targetBytes = opts.targetBytes || (1024 * 1024);
+      // 画质优先：分辨率永不缩小；只有体积超过 targetBytes（NGA 视频阈值留余量）才逐级抽帧；
+      // 抽帧到上限仍超标则保留「原始分辨率 + 全部帧数」的转换结果交由 NGA 转视频。
+      var targetBytes = opts.targetBytes || (2.8 * 1024 * 1024);
       var maxBytes = opts.maxBytes || (7.6 * 1024 * 1024);
       var meta = parseWebpMeta(buf);
       if (!meta || !meta.animated) throw new Error('NOT_ANIMATED_WEBP');
@@ -2734,40 +2737,35 @@
       if (!ID) throw new Error('NO_IMAGEDECODER');
       var o = {
         maxFrames: opts.maxFrames || 400,
-        maxPixels: opts.maxPixels || 4 * 1024 * 1024,
+        maxPixels: opts.maxPixels || (16 * 1024 * 1024),
         diffThreshold: opts.diffThreshold,
         ImageDecoder: ID,
         frameStep: 1
       };
-      var scale = 1, step = 1, best = null, result = null, fit = false;
-      for (var pass = 0; pass < 6; pass++) {
+      var scale = 1;
+      var full = null, smallest = null;
+      var maxStep = Math.max(1, opts.maxFrameStep || 4);
+      for (var step = 1; step <= maxStep; step++) {
         o.frameStep = step;
+        var r;
         try {
-          result = await encodePass(buf, meta, scale, o);
+          r = await encodePass(buf, meta, scale, o);
         } catch (e) {
-          // 原图像素数超上限（TOO_LARGE）：直接缩尺寸重试，而不是整体失败
+          // 像素总数超出编码上限（TOO_LARGE，>16MP）：极端大图才缩尺寸，属技术兜底
           if (e && e.message === 'TOO_LARGE' && scale > 0.15) {
             scale *= 0.6;
+            step--;
             continue;
           }
           throw e;
         }
-        if (!best || result.bytes.length < best.bytes.length) best = result;
-        if (result.bytes.length <= targetBytes) { fit = true; break; }
-        if (pass % 2 === 0) {
-          // 字节数近似与像素数成正比：按 sqrt(目标/当前) 估一个新缩放，一两次就能落进目标
-          var ratio = Math.sqrt(targetBytes / result.bytes.length);
-          var ns = scale * ratio;
-          if (ns < 0.15) ns = 0.15;
-          scale = Math.min(scale, ns);
-        } else {
-          // 尺寸已经不小还超标：开始丢帧（时长合并，动画时长不变）
-          step = Math.min(4, step + 1);
-        }
+        if (step === 1) full = r;
+        if (!smallest || r.bytes.length < smallest.bytes.length) smallest = r;
+        if (r.bytes.length <= targetBytes) { r.fit = 'target'; return r; }
       }
-      if (!best) throw new Error('CONVERT_FAILED');
-      best.fit = fit ? 'target' : (best.bytes.length <= maxBytes ? 'limit' : 'over');
-      return best;
+      if (full && full.bytes.length <= maxBytes) { full.fit = 'over'; return full; }
+      if (smallest) { smallest.fit = 'limit'; return smallest; }
+      throw new Error('CONVERT_FAILED');
     }
     return { parseWebpMeta: parseWebpMeta, convertAnimatedWebpToGif: convertAnimatedWebpToGif };
   })();
@@ -2850,9 +2848,11 @@
       if (r.step > 1) spec.push('隔 ' + r.step + ' 帧取 1 帧（时长不变）');
       const specText = spec.length ? '，' + spec.join('、') : '';
       let sizeNote;
-      if (r.fit === 'target') sizeNote = '，已压到 1MB 内（NGA 保持 GIF 循环播放，不会转视频）';
-      else if (r.bytes.length > 3 * 1024 * 1024) sizeNote = '，体积偏大，NGA 可能把它转成视频（建议再压到 1MB 内）';
-      else sizeNote = '，NGA 可能需要点击才播放';
+      if (r.fit === 'target') sizeNote = r.step === 1
+        ? '，帧数与分辨率完整保留，NGA 保持 GIF 不转视频'
+        : '，分辨率未缩放、抽帧后低于视频阈值，NGA 保持 GIF 不转视频';
+      else if (r.fit === 'over') sizeNote = '，已保留原始分辨率与全部帧数；体积超过视频阈值，NGA 会把它转成视频播放';
+      else sizeNote = '，已尽量抽帧仍超出体积上限，NGA 会把它转成视频或可能上传失败';
       showToast(win, '检测到 WebP 动图（NGA 服务器不支持），已自动转成 GIF 再上传：' + r.width + '×' + r.height + '，' + r.kept + '/' + r.frames + ' 帧' + specText + '，' + mb + ' MB' + sizeNote, 'info');
       log('WebP 动图已转 GIF：' + base + '.gif ' + r.width + 'x' + r.height + ' 帧' + r.kept + '/' + r.frames + ' 缩放' + r.scale.toFixed(2) + ' 步长' + r.step + ' ' + r.bytes.length + 'B fit=' + r.fit);
       return true;
