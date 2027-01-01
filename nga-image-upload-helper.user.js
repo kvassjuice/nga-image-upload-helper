@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NGA 图片上传默认原图 / 压缩(pngquant) / 转webp 切换
 // @namespace    https://bbs.nga.cn/
-// @version      2.15.2
+// @version      2.16.0
 // @description  NGA 上传附件可选 pngquant / 原图 / 转webp；图片自动折叠，可视化/传统编辑器切换与加载修复，仅编辑页显示控制面板，支持勾选后仅批量删除所选附件（全选同步 + 二次确认 + 消息条提示）
 // @author       -
 // @match        *://nga.cn/*
@@ -43,7 +43,7 @@
   const SELECT_ALL_BOX_ID = 'nga-auto-select-all-box';
   const SELECT_ALL_TEXT_ID = 'nga-auto-select-all-text';
   const DEL_CHECK_CLASS = 'nga-auto-del-check';
-  const SCRIPT_VERSION = '2.15.2';
+  const SCRIPT_VERSION = '2.16.0';
   const DEFAULT_DEL_BTN_TEXT = '批量删除所选';
   const DEFAULT_DEL_BTN_TITLE = '仅删除已勾选的附件；先在上方勾选或点「全选附件」';
 
@@ -63,6 +63,10 @@
   const UPLOAD_RETRY_LADDER = [VALUE_WEBP, VALUE_AUTO, VALUE_PNGQUANT, VALUE_ORIGINAL];
   // GIF 动图没有 pngquant 选项，且站点「转webp」对帧动画不处理，重试只用原生「自动压缩 / 不压缩」
   const GIF_RETRY_LADDER = [VALUE_AUTO, VALUE_ORIGINAL];
+  // NGA 服务端按 GIF 体积区别对待（社区实测）：≤1MB 正常循环播放；1-3MB 变成点击才动的伪 GIF；
+  // 3MB 以上直接转成 mp4 视频；5MB 以上可能报文件过大。因此 WebP 动图转 GIF 时以 1MB 为软目标压缩。
+  const NGA_GIF_TARGET_BYTES = 1024 * 1024;
+  const NGA_GIF_HARD_MAX_BYTES = 7.6 * 1024 * 1024;
   const AUTO_SIZE_LABEL = {
     [VALUE_ORIGINAL]: '不压缩(原图)',
     [VALUE_AUTO]: '自动压缩',
@@ -2262,6 +2266,9 @@
   // ---------- 动图 WebP 自动转 GIF ----------
   // NGA 服务端 PHP GD 解不了动图 WebP（imagecreatefromwebp 直接 fatal: "gd-webp cannot allocate temporary buffer"），
   // 所以选图后就在浏览器里用 WebCodecs ImageDecoder 解帧、自带调色板+LZW 编码成标准 GIF 再交给站点 GIF 通道上传。
+  // 注意体积：NGA 会把 3MB 以上的 GIF 自动转成 mp4 视频（1-3MB 变点击播放的伪 GIF），所以转换以
+  // targetBytes（默认 1MB）为软目标：先按比例缩尺寸，仍超标则隔帧抽取（合并被跳过帧的时长），
+  // 硬上限仍是 maxBytes（默认 7.6MB，附件上传限制），达不到软目标时取最小结果并提示。
   const NGAGifConv = (function () {
 
     function parseWebpMeta(buf) {
@@ -2551,6 +2558,10 @@
       if (!n || n < 2) throw new Error('NOT_ANIMATED');
       if (n > opts.maxFrames) throw new Error('TOO_MANY_FRAMES');
 
+      var step = Math.max(1, opts.frameStep | 0);
+      var kept = Math.ceil(n / step);
+      if (kept < 2) throw new Error('NOT_ANIMATED');
+
       var W = Math.max(1, Math.round(meta.width * scale));
       var H = Math.max(1, Math.round(meta.height * scale));
       if (W * H > opts.maxPixels) throw new Error('TOO_LARGE');
@@ -2575,14 +2586,18 @@
       var idxBuf = new Uint8Array(W * H);
       var totalMs = 0;
 
-      for (var fi = 0; fi < n; fi++) {
+      for (var fi = 0; fi < n; fi += step) {
         var res = await dec.decode({ frameIndex: fi });
         var frame = res.image;
         ctx.clearRect(0, 0, W, H);
         ctx.drawImage(frame, 0, 0, W, H);
         var durUs = frame.duration || 0;
         frame.close();
-        var ms = meta.durations[fi] || Math.round(durUs / 1000) || 100;
+        // 隔帧抽取时把被跳过帧的时长合并进来，保证整段动画时长不变
+        var ms = 0;
+        for (var si = fi, last = Math.min(fi + step, n); si < last; si++) {
+          ms += meta.durations[si] || Math.round(durUs / 1000) || 100;
+        }
         totalMs += ms;
         var cs = Math.max(2, Math.round(ms / 10));
         if (cs > 65535) cs = 65535;
@@ -2706,11 +2721,12 @@
       }
       w.byte(0x3B); // trailer
       try { dec.close(); } catch (e) { /* ignore */ }
-      return { bytes: w.result(), width: W, height: H, frames: n, durationMs: totalMs, scale: scale };
+      return { bytes: w.result(), width: W, height: H, frames: n, kept: kept, step: step, durationMs: totalMs, scale: scale };
     }
 
     async function convertAnimatedWebpToGif(buf, opts) {
       opts = opts || {};
+      var targetBytes = opts.targetBytes || (1024 * 1024);
       var maxBytes = opts.maxBytes || (7.6 * 1024 * 1024);
       var meta = parseWebpMeta(buf);
       if (!meta || !meta.animated) throw new Error('NOT_ANIMATED_WEBP');
@@ -2720,15 +2736,38 @@
         maxFrames: opts.maxFrames || 400,
         maxPixels: opts.maxPixels || 4 * 1024 * 1024,
         diffThreshold: opts.diffThreshold,
-        ImageDecoder: ID
+        ImageDecoder: ID,
+        frameStep: 1
       };
-      var scale = 1, result = null;
-      for (var attempt = 0; attempt < 4; attempt++) {
-        result = await encodePass(buf, meta, scale, o);
-        if (result.bytes.length <= maxBytes) break;
-        scale *= 0.8;
+      var scale = 1, step = 1, best = null, result = null, fit = false;
+      for (var pass = 0; pass < 6; pass++) {
+        o.frameStep = step;
+        try {
+          result = await encodePass(buf, meta, scale, o);
+        } catch (e) {
+          // 原图像素数超上限（TOO_LARGE）：直接缩尺寸重试，而不是整体失败
+          if (e && e.message === 'TOO_LARGE' && scale > 0.15) {
+            scale *= 0.6;
+            continue;
+          }
+          throw e;
+        }
+        if (!best || result.bytes.length < best.bytes.length) best = result;
+        if (result.bytes.length <= targetBytes) { fit = true; break; }
+        if (pass % 2 === 0) {
+          // 字节数近似与像素数成正比：按 sqrt(目标/当前) 估一个新缩放，一两次就能落进目标
+          var ratio = Math.sqrt(targetBytes / result.bytes.length);
+          var ns = scale * ratio;
+          if (ns < 0.15) ns = 0.15;
+          scale = Math.min(scale, ns);
+        } else {
+          // 尺寸已经不小还超标：开始丢帧（时长合并，动画时长不变）
+          step = Math.min(4, step + 1);
+        }
       }
-      return result;
+      if (!best) throw new Error('CONVERT_FAILED');
+      best.fit = fit ? 'target' : (best.bytes.length <= maxBytes ? 'limit' : 'over');
+      return best;
     }
     return { parseWebpMeta: parseWebpMeta, convertAnimatedWebpToGif: convertAnimatedWebpToGif };
   })();
@@ -2799,14 +2838,23 @@
         (typeof ImageDecoder !== 'undefined' ? ImageDecoder : null);
       if (!ID) throw new Error('NO_IMAGEDECODER');
       const buf = await srcFile.arrayBuffer();
-      const r = await NGAGifConv.convertAnimatedWebpToGif(buf, { maxBytes: 7.6 * 1024 * 1024, ImageDecoder: ID });
+      const r = await NGAGifConv.convertAnimatedWebpToGif(buf, { targetBytes: NGA_GIF_TARGET_BYTES, maxBytes: NGA_GIF_HARD_MAX_BYTES, ImageDecoder: ID });
       const base = String(srcFile.name || 'image').replace(/\.[^./\\]+$/, '');
       const outFile = new File([r.bytes], base + '.gif', { type: 'image/gif', lastModified: Date.now() });
       row.__file = outFile;
       row.setAttribute('data-nga-converted-gif', '1');
       try { setRowAutoSize(row, VALUE_AUTO); } catch (e) { /* ignore */ }
-      showToast(win, '检测到 WebP 动图（NGA 服务器不支持），已自动转成 GIF 再上传：' + r.width + '×' + r.height + '，' + r.frames + ' 帧，' + (r.bytes.length / 1048576).toFixed(1) + ' MB', 'info');
-      log('WebP 动图已转 GIF：' + base + '.gif ' + r.width + 'x' + r.height + ' ' + r.frames + ' 帧 ' + r.bytes.length + 'B');
+      const mb = (r.bytes.length / 1048576).toFixed(1);
+      const spec = [];
+      if (r.scale < 0.995) spec.push('缩放 ' + Math.round(r.scale * 100) + '%');
+      if (r.step > 1) spec.push('隔 ' + r.step + ' 帧取 1 帧（时长不变）');
+      const specText = spec.length ? '，' + spec.join('、') : '';
+      let sizeNote;
+      if (r.fit === 'target') sizeNote = '，已压到 1MB 内（NGA 保持 GIF 循环播放，不会转视频）';
+      else if (r.bytes.length > 3 * 1024 * 1024) sizeNote = '，体积偏大，NGA 可能把它转成视频（建议再压到 1MB 内）';
+      else sizeNote = '，NGA 可能需要点击才播放';
+      showToast(win, '检测到 WebP 动图（NGA 服务器不支持），已自动转成 GIF 再上传：' + r.width + '×' + r.height + '，' + r.kept + '/' + r.frames + ' 帧' + specText + '，' + mb + ' MB' + sizeNote, 'info');
+      log('WebP 动图已转 GIF：' + base + '.gif ' + r.width + 'x' + r.height + ' 帧' + r.kept + '/' + r.frames + ' 缩放' + r.scale.toFixed(2) + ' 步长' + r.step + ' ' + r.bytes.length + 'B fit=' + r.fit);
       return true;
     } catch (e) {
       try { row.setAttribute('data-nga-gif-convert-failed', String((e && e.message) || e)); } catch (e2) { /* ignore */ }
@@ -2837,7 +2885,7 @@
       tail = '未能自动压缩或切换上传模式';
     }
     const advice = gif
-      ? 'GIF 动图不能自动压缩（会丢失帧动画），可把 GIF 压到 8MB 以内或降低帧数/尺寸后重试。'
+      ? 'GIF 动图不能自动压缩（会丢失帧动画）。NGA 对 GIF 按体积处理：1MB 内循环播放，3MB 以上转成 mp4 视频，5MB 以上可能传不上去；请把 GIF 压到 1MB 内（降帧数/缩尺寸）后重试。'
       : '可改用「转webp」、把图片压到 1MB 以内或缩到 1280px 以内后重试。';
     showToast(win, '这张' + (gif ? '动图' : '图片') + '上传失败' + reasonPart + '；' + tail + '，已放回待上传列表。' + advice, 'error');
     log('上传失败，' + tail + reasonPart + '：' + String(row.textContent || '').replace(/\s+/g, ' ').slice(0, 40));
